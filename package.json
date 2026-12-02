@@ -1,6 +1,6 @@
 {
   "name": "@satee/openfeature-web-provider",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "OpenFeature provider for reading Satee feature flags in the browser",
   "keywords": [
     "openfeature",
