@@ -22,5 +22,5 @@ export function checkPublicKey(key: unknown): { body: string } | { refused: KeyR
 }
 
 // The public file has its own label, so its path is never a server file's, even for a server key with the same body.
-export const publicFilePath = (body: string) =>
-  `/v2/${sha256Hex(`satee-public-flags-v1:${body}`).slice(0, 32)}/flags.json`;
+export const publicPathId = (body: string) => sha256Hex(`satee-public-flags-v1:${body}`).slice(0, 32);
+export const publicFilePath = (body: string) => `/v2/${publicPathId(body)}/flags.json`;

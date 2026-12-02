@@ -20,10 +20,12 @@ import {
   categoryOf,
   type FakeFlagServer,
   FakePage,
+  FakeStorage,
   type LogLine,
   publicKeyFor,
   type RecordedRequest,
   recordingLogger,
+  storageKeyFor,
 } from "./fakes.ts";
 
 type Evaluation = { value: unknown; reason: string; variant?: string; errorCode?: string };
@@ -46,6 +48,9 @@ const WATCHED = [ProviderEvents.Ready, ProviderEvents.Stale, ProviderEvents.Erro
 /** `skipped` names each skipped check for the report; `notRun` and `failed` hold labels of whole steps. */
 export type Outcome = { skipped: string[]; notRun: string[]; failed: { label: string; error: unknown }[] };
 
+const fixtureText = (fixture: string) =>
+  new TextDecoder("utf-8", { ignoreBOM: true }).decode(readFileSync(suiteFile(`fixtures/flag-files/${fixture}`)));
+
 /**
  * Runs one scenario, recording the provider's log lines into `lines`. A failure in a step named in `known` (as
  * "#7 expectStatus") is recorded and the run goes on; a failure in any other step ends the run.
@@ -57,8 +62,17 @@ export async function runScenario(
   known: ReadonlySet<string> = new Set(),
 ): Promise<Outcome> {
   const clock = new VirtualClock();
-  const page = new FakePage(scenario.page?.visibility !== "hidden");
+  const storage = new FakeStorage(scenario.page?.storage ?? "available");
+  const page = new FakePage(scenario.page?.visibility !== "hidden", storage);
   const { publicKey, path } = publicKeyFor(scenario.sdkKey);
+  const ownKey = storageKeyFor(publicKey.slice("satee_client_".length));
+  const stored = scenario.page?.stored as
+    | { fixture?: string; ageMs?: number; body?: string; unreadable?: true }
+    | undefined;
+  if (stored?.fixture) {
+    const entry = { savedAt: clock.now() - (stored.ageMs ?? 0), body: fixtureText(stored.fixture) };
+    storage.items.set(stored.body === undefined ? ownKey : storageKeyFor(stored.body), JSON.stringify(entry));
+  } else if (stored?.unreadable) storage.items.set(ownKey, "{not the provider's format");
   const events: SeenEvent[] = [];
   const seen = { requests: 0, events: 0, logs: 0 };
   const skipped: string[] = [];
@@ -135,6 +149,7 @@ export async function runScenario(
             provider = new SateeWebProvider({
               publicKey,
               pollIntervalMs: scenario.options?.pollIntervalMs,
+              storage: scenario.options?.storage,
               logger: recordingLogger(lines),
               [testClock]: clock,
               [testPage]: page,
@@ -144,6 +159,17 @@ export async function runScenario(
             client = OpenFeature.getClient(scenario.id);
             for (const [type, handler] of handlers) client.addHandler(type, handler);
             ready.finally(() => (startup = "completed")).catch(() => {});
+            break;
+          }
+          case "expectStorage": {
+            const text = storage.items.get(ownKey);
+            if (step.absent) {
+              assert.equal(text, undefined, `${name}: no stored copy`);
+              break;
+            }
+            const entry = JSON.parse(text ?? "null") as { savedAt: number; body: string } | null;
+            assert.equal(entry?.body, fixtureText(step.fixture as string), `${name}: stored file`);
+            if (step.ageMs !== undefined) assert.equal(clock.now() - (entry?.savedAt ?? 0), step.ageMs, `${name}: age`);
             break;
           }
           case "hide":

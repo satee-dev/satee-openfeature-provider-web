@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, it, type TestContext } from "node:test";
 import { OpenFeature, ProviderEvents, ProviderStatus } from "@openfeature/web-sdk";
 import { SateeWebProvider } from "../src/index.ts";
-import { testClock } from "../src/provider.ts";
+import { type Page, testClock, testPage } from "../src/provider.ts";
 import { VirtualClock } from "./virtual-clock.ts";
 
 const file = (revision: number, defaultVariant: "on" | "off") =>
@@ -13,7 +13,7 @@ const file = (revision: number, defaultVariant: "on" | "off") =>
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 
-function setUp(t: TestContext, first: { body: string } | { status: number }) {
+function setUp(t: TestContext, first: { body: string } | { status: number }, page?: Page) {
   const clock = new VirtualClock();
   let answer = first;
   let requests = 0;
@@ -24,7 +24,9 @@ function setUp(t: TestContext, first: { body: string } | { status: number }) {
   const provider = new SateeWebProvider({
     publicKey: "satee_client_7Rq2mXv9KpL4nTz8WbY3cHd6",
     logger,
+    storage: page !== undefined,
     [testClock]: clock,
+    [testPage]: page,
   } as never);
   const settle = async () => {
     for (let quiet = 0; quiet < 3; ) {
@@ -42,6 +44,7 @@ function setUp(t: TestContext, first: { body: string } | { status: number }) {
     provider,
     advance,
     settle,
+    now: () => clock.now(),
     /** Moves the clock as a sleeping device does, so every timer due meanwhile fires late. */
     sleep: async (ms: number) => {
       clock.moveTo(clock.now() + ms);
@@ -119,4 +122,29 @@ it("after the device sleeps past the stale bound, gives the poll sent on waking 
   assert.equal(client.providerStatus, ProviderStatus.READY);
   await advance(1);
   assert.equal(client.providerStatus, ProviderStatus.STALE);
+});
+
+it("keeps serving newer flags held in memory over an older stored copy after a restart", async (t) => {
+  const items = new Map<string, string>();
+  const full = {
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem: () => {
+      throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    },
+    removeItem: (key: string) => void items.delete(key),
+  };
+  const page: Page = { visible: () => true, storage: () => full, watch: () => () => {} };
+  const { provider, serve, settle, advance, now } = setUp(t, { body: file(2, "off") }, page);
+  items.set("satee:v2:c51592ec9a9486ce36157ffb2d31d0e8", JSON.stringify({ savedAt: now(), body: file(1, "on") }));
+  await OpenFeature.setProviderAndWait(provider);
+  await settle();
+  const client = OpenFeature.getClient();
+  assert.equal(client.getBooleanValue("new-checkout", true), false, "the network file replaced the copy in memory");
+  serve({ status: 500 });
+  await OpenFeature.setProviderAndWait(new SateeWebProvider({ publicKey: undefined, logger }));
+  const ready = OpenFeature.setProviderAndWait(provider);
+  await settle();
+  await advance(5000);
+  await ready;
+  assert.equal(client.getBooleanValue("new-checkout", true), false, "still the network file, not the older copy");
 });

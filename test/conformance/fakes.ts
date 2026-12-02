@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { inspect } from "node:util";
 import type { Logger } from "@openfeature/web-sdk";
 import type { Page } from "../../src/provider.ts";
+import { publicPathId } from "../../src/public-key.ts";
 import { readSuiteJson } from "../suite.ts";
 
 export type Capability =
@@ -23,6 +24,7 @@ export const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>([
   "logs",
   "non-string-targeting-key",
   "visibility",
+  "storage",
 ]);
 
 const publicPaths = new Map(
@@ -31,6 +33,12 @@ const publicPaths = new Map(
     v.path,
   ]),
 );
+/** Where a provider started with the public key whose body is `body` keeps its stored copy. */
+export function storageKeyFor(body: string): string {
+  if (!publicPaths.has(body)) throw new Error(`vectors/public-path-ids.json has no body ${body}`);
+  return `satee:v2:${publicPathId(body)}`;
+}
+
 /** The public key a browser provider starts with in place of a scenario's server key, and the path it must ask for. */
 export function publicKeyFor(serverKey: string): { publicKey: string; path: string | undefined } {
   const body = serverKey.slice("satee_server_".length);
@@ -130,14 +138,35 @@ export function assertNoLeaks(lines: LogLine[], publicKey: string, path: string 
   }
 }
 
-/** A page the harness hides and shows. */
+/** Storage as the scenario's page has it: working, throwing on every access, missing, or refusing writes. */
+export class FakeStorage {
+  readonly items = new Map<string, string>();
+  readonly mode: string;
+  constructor(mode: string) {
+    this.mode = mode;
+  }
+  getItem = (key: string) => this.items.get(key) ?? null;
+  setItem = (key: string, value: string) => {
+    if (this.mode === "full") throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    this.items.set(key, value);
+  };
+  removeItem = (key: string) => void this.items.delete(key);
+}
+
+/** A page the harness hides and shows, with the scenario's storage. */
 export class FakePage implements Page {
   #visible: boolean;
   readonly #listeners = new Set<() => void>();
-  constructor(visible: boolean) {
+  readonly #storage: FakeStorage;
+  constructor(visible: boolean, storage: FakeStorage) {
     this.#visible = visible;
+    this.#storage = storage;
   }
   visible = () => this.#visible;
+  storage = () => {
+    if (this.#storage.mode === "throws") throw new DOMException("The operation is insecure.", "SecurityError");
+    return this.#storage.mode === "missing" ? null : this.#storage;
+  };
   watch = (listener: () => void) => {
     this.#listeners.add(listener);
     return () => void this.#listeners.delete(listener);

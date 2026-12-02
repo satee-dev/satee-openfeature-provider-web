@@ -13,8 +13,9 @@ import {
 } from "@openfeature/web-sdk";
 import { evaluate, type FlagType } from "./evaluate.ts";
 import { changedKeys, FlagFileError, type FlagSet, parseFlagFile } from "./flag-file.ts";
-import { checkPublicKey, publicFilePath, REFUSAL_MESSAGES } from "./public-key.ts";
+import { checkPublicKey, publicFilePath, publicPathId, REFUSAL_MESSAGES } from "./public-key.ts";
 import { retryAfterMs } from "./retry-after.ts";
+import { type StorageLike, StoredCopy } from "./stored-copy.ts";
 
 const MAX_TIMER_MS = 2 ** 31 - 1;
 const MIN_POLL_MS = 1000;
@@ -34,6 +35,8 @@ export type SateeWebProviderOptions = {
   publicKey: string | undefined;
   /** Time between polls in ms; values below 1000 are raised to 1000. */
   pollIntervalMs?: number;
+  /** Keep a copy of the flags in the browser's storage for the next page load; `false` reads and writes nothing. */
+  storage?: boolean;
   /** Another host to read the public file from, such as a local server in tests. */
   baseUrl?: string;
   logger?: Logger;
@@ -57,16 +60,19 @@ type PollResult =
   | { kind: "refused"; status: 403 | 404 }
   | { kind: "failed"; reason: string; ignoredFile?: boolean; retryAfterMs?: number | undefined };
 type Finished = { result: PollResult; finishedAt: number };
-/** Lets tests stand in for the page's visibility. */
+/** Lets tests stand in for the page's visibility and storage. */
 export const testPage: unique symbol = Symbol("satee.testPage");
 export type Page = {
   visible(): boolean;
+  /** The storage the copy is kept in; it may throw, as browsers do when storage is blocked. */
+  storage(): StorageLike | null | undefined;
   /** Calls `listener` whenever the page may have become visible or hidden, until the returned function is called. */
   watch(listener: () => void): () => void;
 };
 // Where there is no document, as in a worker or on a server, the page counts as visible.
 const REAL_PAGE: Page = {
   visible: () => typeof document === "undefined" || document.visibilityState !== "hidden",
+  storage: () => globalThis.localStorage,
   watch(listener) {
     if (typeof document === "undefined") return () => {};
     document.addEventListener("visibilitychange", listener);
@@ -108,19 +114,28 @@ export class SateeWebProvider implements Provider {
   #nextPoll: { dueAt: number; signal: AbortSignal } | undefined;
   #staleFloor = 0;
   #stopWatching = () => {};
+  readonly #copy: StoredCopy | undefined;
+  // Whether the held flags came from the stored copy: the first file from the network replaces them whatever its
+  // revision, since a floor taken from storage would outlive a reload.
+  #fromCopy = false;
   #episode: Episode | undefined;
 
   // Never throws, since a page often creates its provider as a module loads: a refused key is reported at start.
   constructor(options: SateeWebProviderOptions) {
-    const { publicKey, pollIntervalMs, baseUrl, logger } = options ?? {};
+    const { publicKey, pollIntervalMs, baseUrl, logger, storage } = options ?? {};
     this.#key = checkPublicKey(publicKey);
     const body = "body" in this.#key ? this.#key.body : "";
-    this.#url = `${String(baseUrl ?? "https://flags.satee.dev").replace(/\/+$/, "")}${publicFilePath(body)}`;
+    const path = publicFilePath(body);
+    this.#url = `${String(baseUrl ?? "https://flags.satee.dev").replace(/\/+$/, "")}${path}`;
     this.#keyHint = `key ending ${body.slice(-4)}`;
     this.#logger = new SafeLogger(logger ?? new DefaultLogger());
     const seams = options as { [testClock]?: Clock; [testPage]?: Page } | undefined;
     this.#clock = seams?.[testClock] ?? REAL_CLOCK;
-    this.#page = seams?.[testPage] ?? REAL_PAGE;
+    const page = seams?.[testPage] ?? REAL_PAGE;
+    this.#page = page;
+    const debug = (message: string) => this.#logger.debug(message);
+    this.#copy =
+      storage === false || !body ? undefined : new StoredCopy(() => page.storage(), publicPathId(body), debug);
     const interval = typeof pollIntervalMs === "number" && Number.isFinite(pollIntervalMs) ? pollIntervalMs : 5000;
     this.#pollIntervalMs = Math.min(MAX_TIMER_MS, Math.max(MIN_POLL_MS, interval));
   }
@@ -149,6 +164,20 @@ export class SateeWebProvider implements Provider {
       return;
     }
     this.#stopWatching = this.#page.watch(() => this.#visibilityChanged(signal));
+    // Only a page load starts from the copy: on a restart the flags in memory are at least as new.
+    const copy = this.#held ? undefined : this.#readCopy();
+    if (copy) {
+      this.#held = copy.flags;
+      this.#fromCopy = true;
+      this.#lastSuccessAt = copy.savedAt;
+      this.#staleFloor = this.#clock.now() + SHOWN_STALE_DELAY_MS;
+      // A valid copy ends startup at once; its first request still goes out at once, even on a hidden page.
+      afterStart(async () => {
+        this.#armStaleTimer(signal);
+        this.#settle(await this.#poll(signal), signal, false);
+      });
+      return;
+    }
     const deadline = this.#clock.now() + STARTUP_MS;
     let endWait = () => {};
     const waitRunsOut = new Promise<undefined>((resolve) => {
@@ -186,6 +215,17 @@ export class SateeWebProvider implements Provider {
     } finally {
       endWait();
       signal.removeEventListener("abort", endWait);
+    }
+  }
+
+  #readCopy(): { savedAt: number; flags: FlagSet } | undefined {
+    const copy = this.#copy?.read(this.#clock.now());
+    if (!copy) return;
+    try {
+      return { savedAt: copy.savedAt, flags: parseFlagFile(copy.body) };
+    } catch {
+      this.#logger.debug("Satee: removed a stored copy that is not a valid flag file");
+      this.#copy?.remove();
     }
   }
 
@@ -382,6 +422,7 @@ export class SateeWebProvider implements Provider {
       if (response.status !== 200) {
         await response.body?.cancel();
         const { status } = response;
+        if (status === 404) this.#copy?.remove();
         if (status === 403 || status === 404) result = { kind: "refused", status };
         else {
           // Readable only where the flag host exposes the header to page script.
@@ -394,12 +435,18 @@ export class SateeWebProvider implements Provider {
         // Page script cannot read the ETag, so a file served again is told by its bytes.
         if (rejected && sameBytes(bytes, rejected.bytes)) result = { kind: "failed", reason: rejected.reason };
         else {
-          const next = parseFlagFile(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes), this.#held?.revision);
+          const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+          const next = parseFlagFile(text, this.#fromCopy ? undefined : this.#held?.revision);
           if (signal.aborted) result = { kind: "failed", reason: "closed" };
           else {
             const changed = this.#held ? changedKeys(this.#held.flags, next.flags) : [];
+            if (this.#fromCopy && this.#held && next.revision < this.#held.revision) {
+              this.#logger.debug("Satee: the network file's revision is lower than the stored copy's; using it");
+            }
             this.#held = next;
+            this.#fromCopy = false;
             this.#rejected = undefined;
+            this.#copy?.write(text, this.#clock.now());
             result = { kind: "loaded", changed };
           }
         }
