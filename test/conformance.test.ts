@@ -16,7 +16,7 @@ import {
   publicKeyFor,
   recordingLogger,
 } from "./conformance/fakes.ts";
-import { runScenario, type Scenario } from "./conformance/scenario.ts";
+import { runScenario, type Scenario, type Step } from "./conformance/scenario.ts";
 import { readSuiteJson, suiteFile } from "./suite.ts";
 import { VirtualClock } from "./virtual-clock.ts";
 
@@ -195,6 +195,155 @@ describe("conformance: public path IDs", () => {
       assert.equal(publicFilePath(vector.body), vector.path);
       assert.equal(publicFilePath(vector.body).split("/")[2], vector.pathId);
     });
+  }
+});
+
+type Expected = { value?: unknown; variant?: string; reason?: string; rollout?: number };
+type Fixture =
+  | { file: string; expect: "accepted"; flags: Record<string, Expected>; absent?: string[] }
+  | { file: string; expect: "rejected"; rule: string };
+type FlagDefinition = { state: string; variants: Record<string, boolean>; defaultVariant: string };
+
+const FIXTURE_KEY = "satee_server_7Rq2mXv9KpL4nTz8WbY3cHd6";
+
+const flagsOf = (fixture: string) =>
+  (
+    JSON.parse(readFileSync(suiteFile(`fixtures/flag-files/${fixture}`), "utf8")) as {
+      flags: Record<string, FlagDefinition>;
+    }
+  ).flags;
+
+type Variant = "on" | "off";
+type RolloutVectors = {
+  flags: { flag: string; vectors: { id: string; targetingKey: string; expect: Record<string, Variant> }[] }[];
+  keyless: { id: string; targetingKey?: unknown; requires?: Capability[] }[];
+};
+type ManyKeys = {
+  flag: string;
+  shares: number[];
+  vectors: { targetingKey: string; expect: Record<string, Variant> }[];
+};
+const rolloutVectors = readSuiteJson<RolloutVectors>("vectors/rollout.json");
+const manyKeys = readSuiteJson<ManyKeys>("vectors/rollout-10000.json");
+
+/** Evaluates a flag rolled out to `share` with every targeting key and keyless context the vectors list for it. */
+function rolloutSteps(flag: string, share: number): Step[] {
+  const vectors = rolloutVectors.flags.find((f) => f.flag === flag)?.vectors;
+  if (!vectors) throw new Error(`vectors/rollout.json has no flag ${flag}`);
+  const many = manyKeys.flag === flag && manyKeys.shares.includes(share) ? manyKeys.vectors : [];
+  const keyed = [...vectors, ...many.map((v) => ({ ...v, id: v.targetingKey }))];
+  const bucketed = keyed.map(({ id, targetingKey, expect }): Step => {
+    const variant = expect[share];
+    if (!variant) throw new Error(`the rollout vectors have no share ${share} for ${flag} ${id}`);
+    const value = variant === "on";
+    return {
+      step: "evaluate",
+      about: `${flag} ${id}`,
+      flag,
+      type: "boolean",
+      targetingKey,
+      default: !value,
+      expect: { value, variant, reason: "TARGETING_MATCH" },
+    };
+  });
+  const keyless = rolloutVectors.keyless.map(
+    (context): Step => ({
+      step: "evaluate",
+      about: `${flag} ${context.id}`,
+      flag,
+      type: "boolean",
+      ...("targetingKey" in context ? { targetingKey: context.targetingKey } : {}),
+      ...(context.requires ? { requires: context.requires } : {}),
+      default: true,
+      expect: { value: false, variant: "off", reason: "DEFAULT" },
+    }),
+  );
+  return [...bucketed, ...keyless];
+}
+
+/** Evaluates each listed flag with a default that differs from the flag's value, so the result shows which was used. */
+function evaluationSteps(fixture: string, flags: Record<string, Expected>, absent: string[]): Step[] {
+  const definitions = flagsOf(fixture);
+  const present = Object.entries(flags).flatMap(([flag, want]): Step[] => {
+    if (want.rollout !== undefined) return rolloutSteps(flag, want.rollout);
+    if (want.reason === "DISABLED") {
+      const definition = definitions[flag];
+      if (!definition) throw new Error(`${fixture} has no flag ${flag}`);
+      const fallback = !definition.variants[definition.defaultVariant];
+      return [
+        {
+          step: "evaluate",
+          about: flag,
+          flag,
+          type: "boolean",
+          default: fallback,
+          expect: { value: fallback, reason: "DISABLED" },
+        },
+      ];
+    }
+    return [{ step: "evaluate", about: flag, flag, type: "boolean", default: !want.value, expect: want }];
+  });
+  const missing = absent.map(
+    (flag): Step => ({
+      step: "evaluate",
+      about: flag,
+      flag,
+      type: "boolean",
+      default: false,
+      expect: { value: false, reason: "ERROR", errorCode: "FLAG_NOT_FOUND" },
+    }),
+  );
+  return [...present, ...missing];
+}
+
+/** Evaluates each flag of a valid file as SPEC.md's evaluation table says. */
+function expectedFlags(fixture: string): Record<string, Expected> {
+  return Object.fromEntries(
+    Object.entries(flagsOf(fixture)).map(([key, flag]) => [
+      key,
+      flag.state === "DISABLED"
+        ? { reason: "DISABLED" }
+        : { value: flag.variants[flag.defaultVariant], variant: flag.defaultVariant, reason: "STATIC" },
+    ]),
+  );
+}
+
+describe("conformance: flag file fixtures", () => {
+  const manifest = readSuiteJson<{ base: string; fixtures: Fixture[] }>("fixtures/flag-files/manifest.json");
+  it("the suite lists fixtures, and every share of the 10,000-key vector is served by one", () => {
+    assert.ok(manifest.fixtures.length > 0);
+    assert.ok(manyKeys.vectors.length > 0);
+    assert.ok(rolloutVectors.keyless.length > 0);
+    for (const { flag, vectors } of rolloutVectors.flags) assert.ok(vectors.length > 0, `${flag} has vectors`);
+    const served = manifest.fixtures.flatMap((f) => (f.expect === "accepted" ? [f.flags[manyKeys.flag]?.rollout] : []));
+    for (const share of manyKeys.shares)
+      assert.ok(served.includes(share), `a fixture rolls ${manyKeys.flag} out to ${share}`);
+  });
+  for (const fixture of manifest.fixtures) {
+    const scenario: Scenario = {
+      id: fixture.file,
+      title: fixture.file,
+      sdkKey: FIXTURE_KEY,
+      steps: [
+        { step: "serve", file: { fixture: manifest.base, etag: '"base"' } },
+        { step: "start" },
+        { step: "expectStartup", completed: true },
+        { step: "expectRequests", count: 1 },
+        { step: "serve", file: { fixture: fixture.file, etag: '"fixture"' } },
+        { step: "advance", ms: 5000 },
+        { step: "expectRequests", count: 1 },
+        ...(fixture.expect === "accepted"
+          ? evaluationSteps(fixture.file, fixture.flags, fixture.absent ?? [])
+          : [
+              ...evaluationSteps(manifest.base, expectedFlags(manifest.base), []),
+              { step: "expectStatus", status: "READY", requires: ["status"] } as Step,
+              { step: "expectLogs", lines: [{ level: "warn", category: "file-rejected" }], requires: ["logs"] } as Step,
+            ]),
+      ],
+    };
+    check(fixture.file, fixture.file, undefined, [publicKeyFor(FIXTURE_KEY).publicKey], (t, lines, known) =>
+      runChecked(t, scenario, lines, known),
+    );
   }
 });
 
