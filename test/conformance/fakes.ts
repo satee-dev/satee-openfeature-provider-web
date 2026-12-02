@@ -1,0 +1,116 @@
+import assert from "node:assert/strict";
+import { inspect } from "node:util";
+import type { Logger } from "@openfeature/web-sdk";
+
+export type Capability =
+  | "status"
+  | "events"
+  | "stale"
+  | "logs"
+  | "non-string-targeting-key"
+  | "request-headers"
+  | "retry-after"
+  | "visibility"
+  | "storage"
+  | "development-warning"
+  | "context";
+export const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>([
+  "status",
+  "events",
+  "stale",
+  "logs",
+  "non-string-targeting-key",
+]);
+
+type Answer = { file: { bytes: Uint8Array } } | { status: number; retryAfter?: unknown } | { hang: true };
+export type RecordedRequest = { method: string; url: URL; init: RequestInit };
+
+/** Stands in for the global fetch as page script sees it: no ETag, so never a 304, and no Retry-After. */
+export class FakeFlagServer {
+  answer: Answer | undefined;
+  readonly requests: RecordedRequest[] = [];
+  /** Requests whose answer the provider has not yet read to the end or cancelled. A hanging request is not counted. */
+  unfinished = 0;
+
+  fetch = async (input: string | URL, init: RequestInit = {}): Promise<Response> => {
+    this.requests.push({ method: init.method ?? "GET", url: new URL(String(input)), init });
+    this.unfinished++;
+    const answer = this.answer;
+    if (!answer || "hang" in answer) this.unfinished--;
+    if (!answer) throw new Error("the scenario served nothing");
+    if ("file" in answer) {
+      return this.#answer(answer.file.bytes, { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if ("status" in answer) return this.#answer(new Uint8Array(), { status: answer.status });
+    const signal = init.signal;
+    return new Promise((_, reject) => {
+      if (signal?.aborted) reject(signal.reason);
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  };
+
+  #answer(bytes: Uint8Array, init: ResponseInit): Response {
+    let open = true;
+    const finish = () => {
+      if (open) this.unfinished--;
+      open = false;
+    };
+    const body = new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          if (bytes.length > 0) controller.enqueue(bytes);
+        },
+        pull: (controller) => {
+          controller.close();
+          finish();
+        },
+        cancel: finish,
+      },
+      { highWaterMark: 0 },
+    );
+    return new Response(body, init);
+  }
+}
+
+/** Fails unless the request is a plain GET: no header, no credentials or referrer, and a revalidating cache mode. */
+export function assertPlainRequest(name: string, { method, url, init }: RecordedRequest) {
+  assert.equal(method, "GET", `${name}: method`);
+  assert.equal(url.search, "", `${name}: query string`);
+  assert.deepEqual([...new Headers(init.headers).keys()], [], `${name}: headers`);
+  assert.equal(init.credentials, "omit", `${name}: credentials`);
+  assert.equal(init.referrerPolicy, "no-referrer", `${name}: referrer policy`);
+  assert.equal(init.cache, "no-cache", `${name}: cache mode`);
+}
+
+// The provider's log lines carry no category, so the harness tells it by each line's fixed opening words.
+const CATEGORIES: [RegExp, string][] = [
+  [/^Satee: Could not load flags yet/, "not-ready"],
+  [/^Satee: Public key (not found|no longer valid)/, "key-not-found"],
+  [/^Satee: Request refused/, "request-refused"],
+  [/^Satee: Could not refresh flags/, "stale"],
+  [/^Satee: ignored a flag file/, "file-rejected"],
+  [/^Satee: flags for .* are loading again/, "recovered"],
+  [/^Satee: (Satee public key is missing|This is a server key|Satee key is not a public key)/, "key-refused"],
+  [/^Satee: ".*" is not in the public file/, "flag-not-public"],
+];
+export type LogLine = { level: "debug" | "info" | "warn" | "error"; message: string };
+export const categoryOf = (message: string) =>
+  CATEGORIES.find(([opening]) => opening.test(message))?.[1] ?? `uncategorized: ${message}`;
+
+export function recordingLogger(lines: LogLine[]): Logger {
+  const at =
+    (level: LogLine["level"]) =>
+    (...args: unknown[]) =>
+      void lines.push({ level, message: args.map((arg) => (typeof arg === "string" ? arg : inspect(arg))).join(" ") });
+  return { debug: at("debug"), info: at("info"), warn: at("warn"), error: at("error") };
+}
+
+/** Fails if any line names the key, its body, the path ID or the request path. */
+export function assertNoLeaks(lines: LogLine[], publicKey: string, path: string | undefined) {
+  const secrets = [publicKey, publicKey.slice("satee_client_".length), path, path?.split("/")[2]].filter(
+    (s): s is string => !!s,
+  );
+  for (const { level, message } of lines) {
+    for (const secret of secrets) assert.ok(!message.includes(secret), `a ${level} line leaks a secret: ${message}`);
+  }
+}
