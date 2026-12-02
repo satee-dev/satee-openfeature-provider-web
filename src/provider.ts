@@ -12,18 +12,26 @@ import {
   StandardResolutionReasons,
 } from "@openfeature/web-sdk";
 import { evaluate, type FlagType } from "./evaluate.ts";
-import { FlagFileError, type FlagSet, parseFlagFile } from "./flag-file.ts";
+import { changedKeys, FlagFileError, type FlagSet, parseFlagFile } from "./flag-file.ts";
 import { checkPublicKey, publicFilePath, REFUSAL_MESSAGES } from "./public-key.ts";
+import { retryAfterMs } from "./retry-after.ts";
 
+const MAX_TIMER_MS = 2 ** 31 - 1;
+const MIN_POLL_MS = 1000;
 const STARTUP_MS = 5000;
 const STARTUP_RETRY_MS = 1000;
+const KEY_ERROR_BACK_OFF_MS = 60_000;
 const REQUEST_MS = 5000;
+const STALE_MARGIN_MS = 3 * REQUEST_MS;
 const NOT_LOADED_MESSAGE = "Could not load flags yet";
+const STALE_MESSAGE = "Could not refresh flags; serving the last good values";
 const REFUSED_MESSAGE = "Request refused (403). Check the public key and the base URL.";
 
 export type SateeWebProviderOptions = {
   /** The public key from the Setup page in Satee, starting with `satee_client_`. */
   publicKey: string | undefined;
+  /** Time between polls in ms; values below 1000 are raised to 1000. */
+  pollIntervalMs?: number;
   /** Another host to read the public file from, such as a local server in tests. */
   baseUrl?: string;
   logger?: Logger;
@@ -43,15 +51,17 @@ const REAL_CLOCK: Clock = {
 };
 
 type PollResult =
-  | { kind: "loaded" }
+  | { kind: "loaded"; changed: string[] }
   | { kind: "refused"; status: 403 | 404 }
-  | { kind: "failed"; reason: string; ignoredFile?: boolean };
+  | { kind: "failed"; reason: string; ignoredFile?: boolean; retryAfterMs?: number | undefined };
 type Finished = { result: PollResult; finishedAt: number };
-type Episode = { kind: "error" | "fatal"; message: string };
+type Episode = { kind: "error" | "stale" | "fatal"; message: string };
 
 // Never the message of other errors: some engines put the URL, path ID included, in it.
 const describeFailure = (error: unknown) =>
   error instanceof FlagFileError ? error.message : error instanceof Error ? error.name : "unknown error";
+
+const sameBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((byte, i) => byte === b[i]);
 
 export class SateeWebProvider implements Provider {
   readonly metadata = { name: "Satee" } as const;
@@ -62,20 +72,28 @@ export class SateeWebProvider implements Provider {
   readonly #url: string;
   readonly #keyHint: string;
   readonly #logger: Logger;
+  readonly #pollIntervalMs: number;
   readonly #clock: Clock;
   #run = new AbortController();
   #held: FlagSet | undefined;
+  #rejected: { bytes: Uint8Array; reason: string } | undefined;
+  #pollTimer: unknown;
+  #staleTimer: unknown;
+  #lastFailure: string | undefined;
+  #lastSuccessAt = 0;
   #episode: Episode | undefined;
 
   // Never throws, since a page often creates its provider as a module loads: a refused key is reported at start.
   constructor(options: SateeWebProviderOptions) {
-    const { publicKey, baseUrl, logger } = options ?? {};
+    const { publicKey, pollIntervalMs, baseUrl, logger } = options ?? {};
     this.#key = checkPublicKey(publicKey);
     const body = "body" in this.#key ? this.#key.body : "";
     this.#url = `${String(baseUrl ?? "https://flags.satee.dev").replace(/\/+$/, "")}${publicFilePath(body)}`;
     this.#keyHint = `key ending ${body.slice(-4)}`;
     this.#logger = new SafeLogger(logger ?? new DefaultLogger());
     this.#clock = (options as { [testClock]?: Clock } | undefined)?.[testClock] ?? REAL_CLOCK;
+    const interval = typeof pollIntervalMs === "number" && Number.isFinite(pollIntervalMs) ? pollIntervalMs : 5000;
+    this.#pollIntervalMs = Math.min(MAX_TIMER_MS, Math.max(MIN_POLL_MS, interval));
   }
 
   async initialize(): Promise<void> {
@@ -93,6 +111,9 @@ export class SateeWebProvider implements Provider {
           // A throwing event handler must not escape a timer.
         }
       }, 0);
+    const held = this.#held;
+    if (held)
+      afterStart(() => this.#held === held && this.#armStaleTimer(signal, this.#lastSuccessAt + this.#staleBoundMs()));
     if ("refused" in this.#key) {
       const message = REFUSAL_MESSAGES[this.#key.refused];
       this.#logger.error(`Satee: ${message}`);
@@ -122,7 +143,7 @@ export class SateeWebProvider implements Provider {
           return;
         }
         const { result, finishedAt } = first;
-        const retryAt = finishedAt + STARTUP_RETRY_MS;
+        const retryAt = finishedAt + this.#delayAfter(result, STARTUP_RETRY_MS);
         if (result.kind === "failed" && retryAt < deadline) {
           this.#logFailedPoll(result);
           await this.#sleep(retryAt - this.#clock.now(), signal);
@@ -141,6 +162,8 @@ export class SateeWebProvider implements Provider {
 
   async onClose(): Promise<void> {
     this.#run.abort();
+    this.#clock.clearTimeout(this.#pollTimer);
+    this.#clock.clearTimeout(this.#staleTimer);
   }
 
   #sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -160,12 +183,65 @@ export class SateeWebProvider implements Provider {
     });
   }
 
+  // Each start owns its signal, so a poll that outlives a close cannot revive polling after a restart.
+  #scheduleNextPoll(signal: AbortSignal, { result, finishedAt }: Finished): void {
+    if (signal.aborted) return;
+    const dueAt = finishedAt + this.#delayAfter(result, this.#pollIntervalMs);
+    this.#pollTimer = this.#clock.setTimeout(
+      async () => this.#settle(await this.#poll(signal), signal, false),
+      Math.max(0, dueAt - this.#clock.now()),
+    );
+  }
+
+  #keyErrorBackOffMs(): number {
+    return Math.max(this.#pollIntervalMs, KEY_ERROR_BACK_OFF_MS);
+  }
+
+  // The margin covers the timeouts of a failed poll and its successor plus one for a late timer, so a single failed poll
+  // never reports Stale.
+  #staleBoundMs(): number {
+    return this.#pollIntervalMs + this.#keyErrorBackOffMs() + STALE_MARGIN_MS;
+  }
+
+  // Re-armed until due, since a timer longer than MAX_TIMER_MS would fire at once.
+  #armStaleTimer(signal: AbortSignal, dueAt: number): void {
+    this.#clock.clearTimeout(this.#staleTimer);
+    if (signal.aborted) return;
+    const wait = Math.min(MAX_TIMER_MS, Math.max(0, dueAt - this.#clock.now()));
+    this.#staleTimer = this.#clock.setTimeout(() => {
+      if (signal.aborted) return;
+      if (this.#clock.now() < dueAt) return this.#armStaleTimer(signal, dueAt);
+      try {
+        this.#begin("stale", STALE_MESSAGE, this.#lastFailure);
+      } catch {
+        // A throwing event handler must not escape a timer.
+      }
+    }, wait);
+  }
+
+  #delayAfter(result: PollResult, usual: number): number {
+    const backOff = this.#keyErrorBackOffMs();
+    if (result.kind === "refused") return backOff;
+    if (result.kind === "failed" && result.retryAfterMs !== undefined) {
+      return Math.max(usual, Math.min(result.retryAfterMs, backOff));
+    }
+    return usual;
+  }
+
   #settle(finished: Finished, signal: AbortSignal, atStartup: boolean): void {
     if (signal.aborted) return;
+    const { result, finishedAt } = finished;
+    if (result.kind === "loaded") {
+      this.#lastFailure = undefined;
+      this.#lastSuccessAt = finishedAt;
+      this.#armStaleTimer(signal, finishedAt + this.#staleBoundMs());
+    }
     try {
-      this.#report(finished.result, atStartup);
+      this.#report(result, atStartup);
     } catch {
-      // A throwing event handler must not escape the provider.
+      // A throwing event handler must not stop polling.
+    } finally {
+      this.#scheduleNextPoll(signal, finished);
     }
   }
 
@@ -180,6 +256,9 @@ export class SateeWebProvider implements Provider {
         this.#logger.info(`Satee: flags for ${this.#keyHint} are loading again`);
         this.events.emit(ProviderEvents.Ready);
       }
+      if (!atStartup && result.changed.length > 0) {
+        this.events.emit(ProviderEvents.ConfigurationChanged, { flagsChanged: result.changed });
+      }
       return;
     }
     if (result.kind === "refused") {
@@ -192,21 +271,28 @@ export class SateeWebProvider implements Provider {
   }
 
   #logFailedPoll(result: { reason: string; ignoredFile?: boolean }): void {
+    this.#lastFailure = result.reason;
     if (result.ignoredFile) this.#logger.warn(`Satee: ignored a flag file for ${this.#keyHint} (${result.reason})`);
     else this.#logger.debug(`Satee: poll failed for ${this.#keyHint} (${result.reason})`);
   }
 
-  // An episode runs from the report of a problem to the next successful request. A problem is not reported again while
-  // it persists, and a new cause of an Error is logged without a second event.
+  // An episode runs from the report of a problem to the next successful poll. A problem is not reported again while it
+  // persists, Stale never replaces an Error, and a new cause of an Error is logged without a second event.
   #begin(kind: Episode["kind"], message: string, reason?: string): void {
     const current = this.#episode;
-    if (current?.message === message) return;
+    if (current && (kind === "stale" || current.message === message)) return;
     if (kind === "fatal") {
       this.#episode = { kind, message };
       this.events.emit(ProviderEvents.Error, { message, errorCode: ErrorCode.PROVIDER_FATAL });
       return;
     }
     const line = `Satee: ${message} (${this.#keyHint}${reason ? `, ${reason}` : ""})`;
+    if (kind === "stale") {
+      this.#episode = { kind, message };
+      this.#logger.warn(line);
+      this.events.emit(ProviderEvents.Stale, { message });
+      return;
+    }
     this.#logger.error(line);
     if (current?.kind === "error") {
       this.#episode = { ...current, message };
@@ -225,6 +311,7 @@ export class SateeWebProvider implements Provider {
       () => request.abort(new DOMException("The request timed out", "TimeoutError")),
       REQUEST_MS,
     );
+    let bytes: Uint8Array | undefined;
     let result: PollResult;
     try {
       // A plain GET with no headers, cookies or referrer: anything more makes the browser send a CORS preflight,
@@ -240,20 +327,32 @@ export class SateeWebProvider implements Provider {
       if (response.status !== 200) {
         await response.body?.cancel();
         const { status } = response;
-        result =
-          status === 403 || status === 404 ? { kind: "refused", status } : { kind: "failed", reason: `HTTP ${status}` };
-      } else {
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        const next = parseFlagFile(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes), this.#held?.revision);
-        if (signal.aborted) result = { kind: "failed", reason: "closed" };
+        if (status === 403 || status === 404) result = { kind: "refused", status };
         else {
-          this.#held = next;
-          result = { kind: "loaded" };
+          // Readable only where the flag host exposes the header to page script.
+          const asked = status === 429 || status === 503 ? response.headers.get("retry-after") : null;
+          result = { kind: "failed", reason: `HTTP ${status}`, retryAfterMs: retryAfterMs(asked, this.#clock.now()) };
+        }
+      } else {
+        bytes = new Uint8Array(await response.arrayBuffer());
+        const rejected = this.#rejected;
+        // Page script cannot read the ETag, so a file served again is told by its bytes.
+        if (rejected && sameBytes(bytes, rejected.bytes)) result = { kind: "failed", reason: rejected.reason };
+        else {
+          const next = parseFlagFile(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes), this.#held?.revision);
+          if (signal.aborted) result = { kind: "failed", reason: "closed" };
+          else {
+            const changed = this.#held ? changedKeys(this.#held.flags, next.flags) : [];
+            this.#held = next;
+            this.#rejected = undefined;
+            result = { kind: "loaded", changed };
+          }
         }
       }
     } catch (error) {
       const reason = describeFailure(error);
       const ignoredFile = error instanceof FlagFileError;
+      if (ignoredFile && bytes) this.#rejected = { bytes, reason };
       result = { kind: "failed", reason, ignoredFile };
     } finally {
       this.#clock.clearTimeout(timer);
