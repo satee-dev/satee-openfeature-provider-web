@@ -52,6 +52,7 @@
     {
       "name": "ESM",
       "path": "dist/index.js",
+      "import": "{ SateeWebProvider }",
       "limit": "6.5 kB",
       "gzip": true
     },

@@ -1,0 +1,294 @@
+import {
+  DefaultLogger,
+  ErrorCode,
+  type EvaluationContext,
+  type JsonValue,
+  type Logger,
+  OpenFeatureEventEmitter,
+  type Provider,
+  ProviderEvents,
+  type ResolutionDetails,
+  SafeLogger,
+  StandardResolutionReasons,
+} from "@openfeature/web-sdk";
+import { evaluate, type FlagType } from "./evaluate.ts";
+import { FlagFileError, type FlagSet, parseFlagFile } from "./flag-file.ts";
+import { checkPublicKey, publicFilePath, REFUSAL_MESSAGES } from "./public-key.ts";
+
+const STARTUP_MS = 5000;
+const STARTUP_RETRY_MS = 1000;
+const REQUEST_MS = 5000;
+const NOT_LOADED_MESSAGE = "Could not load flags yet";
+const REFUSED_MESSAGE = "Request refused (403). Check the public key and the base URL.";
+
+export type SateeWebProviderOptions = {
+  /** The public key from the Setup page in Satee, starting with `satee_client_`. */
+  publicKey: string | undefined;
+  /** Another host to read the public file from, such as a local server in tests. */
+  baseUrl?: string;
+  logger?: Logger;
+};
+
+/** Lets tests run the provider on a virtual clock. */
+export const testClock: unique symbol = Symbol("satee.testClock");
+export type Clock = {
+  now(): number;
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(timer: unknown): void;
+};
+const REAL_CLOCK: Clock = {
+  now: () => Date.now(),
+  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  clearTimeout: (timer) => clearTimeout(timer as number),
+};
+
+type PollResult =
+  | { kind: "loaded" }
+  | { kind: "refused"; status: 403 | 404 }
+  | { kind: "failed"; reason: string; ignoredFile?: boolean };
+type Finished = { result: PollResult; finishedAt: number };
+type Episode = { kind: "error" | "fatal"; message: string };
+
+// Never the message of other errors: some engines put the URL, path ID included, in it.
+const describeFailure = (error: unknown) =>
+  error instanceof FlagFileError ? error.message : error instanceof Error ? error.name : "unknown error";
+
+export class SateeWebProvider implements Provider {
+  readonly metadata = { name: "Satee" } as const;
+  readonly runsOn = "client";
+  readonly events = new OpenFeatureEventEmitter();
+
+  readonly #key: ReturnType<typeof checkPublicKey>;
+  readonly #url: string;
+  readonly #keyHint: string;
+  readonly #logger: Logger;
+  readonly #clock: Clock;
+  #run = new AbortController();
+  #held: FlagSet | undefined;
+  #episode: Episode | undefined;
+
+  // Never throws, since a page often creates its provider as a module loads: a refused key is reported at start.
+  constructor(options: SateeWebProviderOptions) {
+    const { publicKey, baseUrl, logger } = options ?? {};
+    this.#key = checkPublicKey(publicKey);
+    const body = "body" in this.#key ? this.#key.body : "";
+    this.#url = `${String(baseUrl ?? "https://flags.satee.dev").replace(/\/+$/, "")}${publicFilePath(body)}`;
+    this.#keyHint = `key ending ${body.slice(-4)}`;
+    this.#logger = new SafeLogger(logger ?? new DefaultLogger());
+    this.#clock = (options as { [testClock]?: Clock } | undefined)?.[testClock] ?? REAL_CLOCK;
+  }
+
+  async initialize(): Promise<void> {
+    this.onClose();
+    const run = new AbortController();
+    this.#run = run;
+    const { signal } = run;
+    this.#episode = undefined;
+    // The SDK marks the provider ready once initialize resolves, so each start-up outcome is reported after that.
+    const afterStart = (report: () => void) =>
+      this.#clock.setTimeout(() => {
+        try {
+          if (!signal.aborted) report();
+        } catch {
+          // A throwing event handler must not escape a timer.
+        }
+      }, 0);
+    if ("refused" in this.#key) {
+      const message = REFUSAL_MESSAGES[this.#key.refused];
+      this.#logger.error(`Satee: ${message}`);
+      afterStart(() => this.#begin("fatal", message));
+      return;
+    }
+    const deadline = this.#clock.now() + STARTUP_MS;
+    let endWait = () => {};
+    const waitRunsOut = new Promise<undefined>((resolve) => {
+      const timer = this.#clock.setTimeout(() => resolve(undefined), STARTUP_MS);
+      endWait = () => {
+        this.#clock.clearTimeout(timer);
+        resolve(undefined);
+      };
+    });
+    signal.addEventListener("abort", endWait);
+    try {
+      for (;;) {
+        const request = this.#poll(signal);
+        const first = await Promise.race([request, waitRunsOut]);
+        if (signal.aborted) return;
+        if (!first) {
+          afterStart(() => {
+            request.then((late) => this.#settle(late, signal, false));
+            this.#reportNoFlagsAtStartup("a request is still in flight");
+          });
+          return;
+        }
+        const { result, finishedAt } = first;
+        const retryAt = finishedAt + STARTUP_RETRY_MS;
+        if (result.kind === "failed" && retryAt < deadline) {
+          this.#logFailedPoll(result);
+          await this.#sleep(retryAt - this.#clock.now(), signal);
+          if (signal.aborted) return;
+          continue;
+        }
+        if (result.kind === "failed") await waitRunsOut;
+        afterStart(() => this.#settle(first, signal, true));
+        return;
+      }
+    } finally {
+      endWait();
+      signal.removeEventListener("abort", endWait);
+    }
+  }
+
+  async onClose(): Promise<void> {
+    this.#run.abort();
+  }
+
+  #sleep(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      const onAbort = () => {
+        this.#clock.clearTimeout(timer);
+        resolve();
+      };
+      const timer = this.#clock.setTimeout(
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        },
+        Math.max(0, ms),
+      );
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  #settle(finished: Finished, signal: AbortSignal, atStartup: boolean): void {
+    if (signal.aborted) return;
+    try {
+      this.#report(finished.result, atStartup);
+    } catch {
+      // A throwing event handler must not escape the provider.
+    }
+  }
+
+  #reportNoFlagsAtStartup(reason: string): void {
+    if (!this.#held) this.#begin("error", NOT_LOADED_MESSAGE, reason);
+  }
+
+  #report(result: PollResult, atStartup: boolean): void {
+    if (result.kind === "loaded") {
+      if (this.#episode) {
+        this.#episode = undefined;
+        this.#logger.info(`Satee: flags for ${this.#keyHint} are loading again`);
+        this.events.emit(ProviderEvents.Ready);
+      }
+      return;
+    }
+    if (result.kind === "refused") {
+      if (result.status === 403) this.#begin("error", REFUSED_MESSAGE);
+      else this.#begin("error", this.#held ? "Public key no longer valid" : "Public key not found. Check the key.");
+      return;
+    }
+    this.#logFailedPoll(result);
+    if (!this.#held && atStartup) this.#begin("error", NOT_LOADED_MESSAGE, result.reason);
+  }
+
+  #logFailedPoll(result: { reason: string; ignoredFile?: boolean }): void {
+    if (result.ignoredFile) this.#logger.warn(`Satee: ignored a flag file for ${this.#keyHint} (${result.reason})`);
+    else this.#logger.debug(`Satee: poll failed for ${this.#keyHint} (${result.reason})`);
+  }
+
+  // An episode runs from the report of a problem to the next successful request. A problem is not reported again while
+  // it persists, and a new cause of an Error is logged without a second event.
+  #begin(kind: Episode["kind"], message: string, reason?: string): void {
+    const current = this.#episode;
+    if (current?.message === message) return;
+    if (kind === "fatal") {
+      this.#episode = { kind, message };
+      this.events.emit(ProviderEvents.Error, { message, errorCode: ErrorCode.PROVIDER_FATAL });
+      return;
+    }
+    const line = `Satee: ${message} (${this.#keyHint}${reason ? `, ${reason}` : ""})`;
+    this.#logger.error(line);
+    if (current?.kind === "error") {
+      this.#episode = { ...current, message };
+      return;
+    }
+    const errorCode = this.#held ? ErrorCode.GENERAL : ErrorCode.PROVIDER_NOT_READY;
+    this.#episode = { kind, message };
+    this.events.emit(ProviderEvents.Error, { message, errorCode });
+  }
+
+  async #poll(signal: AbortSignal): Promise<Finished> {
+    const request = new AbortController();
+    const abort = () => request.abort();
+    signal.addEventListener("abort", abort);
+    const timer = this.#clock.setTimeout(
+      () => request.abort(new DOMException("The request timed out", "TimeoutError")),
+      REQUEST_MS,
+    );
+    let result: PollResult;
+    try {
+      // A plain GET with no headers, cookies or referrer: anything more makes the browser send a CORS preflight,
+      // which the flag host refuses. The browser's HTTP cache revalidates the file itself.
+      const response = await fetch(this.#url, {
+        method: "GET",
+        mode: "cors",
+        credentials: "omit",
+        cache: "no-cache",
+        referrerPolicy: "no-referrer",
+        signal: request.signal,
+      });
+      if (response.status !== 200) {
+        await response.body?.cancel();
+        const { status } = response;
+        result =
+          status === 403 || status === 404 ? { kind: "refused", status } : { kind: "failed", reason: `HTTP ${status}` };
+      } else {
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        const next = parseFlagFile(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes), this.#held?.revision);
+        if (signal.aborted) result = { kind: "failed", reason: "closed" };
+        else {
+          this.#held = next;
+          result = { kind: "loaded" };
+        }
+      }
+    } catch (error) {
+      const reason = describeFailure(error);
+      const ignoredFile = error instanceof FlagFileError;
+      result = { kind: "failed", reason, ignoredFile };
+    } finally {
+      this.#clock.clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+    }
+    return { result, finishedAt: this.#clock.now() };
+  }
+
+  resolveBooleanEvaluation(key: string, defaultValue: boolean, context: EvaluationContext) {
+    return this.#resolve(key, "boolean", defaultValue, context);
+  }
+
+  resolveStringEvaluation(key: string, defaultValue: string, context: EvaluationContext) {
+    return this.#resolve(key, "string", defaultValue, context);
+  }
+
+  resolveNumberEvaluation(key: string, defaultValue: number, context: EvaluationContext) {
+    return this.#resolve(key, "number", defaultValue, context);
+  }
+
+  resolveObjectEvaluation<T extends JsonValue>(key: string, defaultValue: T, context: EvaluationContext) {
+    return this.#resolve(key, "object", defaultValue, context);
+  }
+
+  // Answers in every state itself: the web SDK sets the status to READY on each context change, so its own
+  // short-circuit for a provider that is not ready cannot be relied on.
+  #resolve<T>(key: string, type: FlagType, defaultValue: T, context: EvaluationContext): ResolutionDetails<T> {
+    const error = (errorCode: ErrorCode) => ({
+      value: defaultValue,
+      reason: StandardResolutionReasons.ERROR,
+      errorCode,
+    });
+    if ("refused" in this.#key) return error(ErrorCode.PROVIDER_FATAL);
+    const held = this.#held;
+    if (!held) return error(ErrorCode.PROVIDER_NOT_READY);
+    return evaluate(held.flags.get(key), type, defaultValue, context?.targetingKey) as ResolutionDetails<T>;
+  }
+}
