@@ -2,7 +2,10 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "lib": ["es2023", "dom"],
-    "types": ["node"]
+    "types": ["node"],
+    "paths": {
+      "@satee/openfeature-web-provider": ["./src/index.ts"]
+    }
   },
-  "include": ["src", "test", "scripts"]
+  "include": ["src", "test", "scripts", "playwright.config.ts"]
 }
