@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { inspect } from "node:util";
 import type { Logger } from "@openfeature/web-sdk";
+import { readSuiteJson } from "../suite.ts";
 
 export type Capability =
   | "status"
@@ -21,6 +22,18 @@ export const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>([
   "logs",
   "non-string-targeting-key",
 ]);
+
+const publicPaths = new Map(
+  readSuiteJson<{ vectors: { body: string; path: string }[] }>("vectors/public-path-ids.json").vectors.map((v) => [
+    v.body,
+    v.path,
+  ]),
+);
+/** The public key a browser provider starts with in place of a scenario's server key, and the path it must ask for. */
+export function publicKeyFor(serverKey: string): { publicKey: string; path: string | undefined } {
+  const body = serverKey.slice("satee_server_".length);
+  return { publicKey: `satee_client_${body}`, path: publicPaths.get(body) };
+}
 
 type Answer = { file: { bytes: Uint8Array } } | { status: number; retryAfter?: unknown } | { hang: true };
 export type RecordedRequest = { method: string; url: URL; init: RequestInit };

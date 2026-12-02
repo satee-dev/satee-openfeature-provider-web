@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, it, type TestContext } from "node:test";
 import { OpenFeature, ProviderEvents } from "@openfeature/web-sdk";
 import { SateeWebProvider } from "../src/index.ts";
@@ -12,9 +13,11 @@ import {
   categoryOf,
   FakeFlagServer,
   type LogLine,
+  publicKeyFor,
   recordingLogger,
 } from "./conformance/fakes.ts";
-import { readSuiteJson } from "./suite.ts";
+import { runScenario, type Scenario } from "./conformance/scenario.ts";
+import { readSuiteJson, suiteFile } from "./suite.ts";
 import { VirtualClock } from "./virtual-clock.ts";
 
 // Where this provider does not pass the suite yet. A check with `steps` fails only if a step outside that list fails,
@@ -58,6 +61,19 @@ function check(
       assertNoLeaks(lines, key, path);
     }
   });
+}
+
+async function runChecked(t: TestContext, scenario: Scenario, lines: LogLine[], known: Known | undefined) {
+  const server = new FakeFlagServer();
+  t.mock.method(globalThis, "fetch", server.fetch);
+  const listed = new Set(known?.steps ?? []);
+  const { skipped, notRun, failed } = await runScenario(scenario, server, lines, listed);
+  const failedLabels = failed.map((f) => f.label);
+  const nowPassing = [...listed].filter((label) => !notRun.includes(label) && !failedLabels.includes(label));
+  assert.deepEqual(nowPassing, [], "steps listed in KNOWN_FAILURES that now pass");
+  for (const step of skipped) await t.test(step, { skip: true });
+  for (const { label, error } of failed) t.diagnostic(`${label}: ${String(error)}`);
+  if (failed.length > 0) t.todo(`${known?.reason}: ${failedLabels.join(", ")}`);
 }
 
 type KeyVector = {
@@ -179,6 +195,17 @@ describe("conformance: public path IDs", () => {
       assert.equal(publicFilePath(vector.body), vector.path);
       assert.equal(publicFilePath(vector.body).split("/")[2], vector.pathId);
     });
+  }
+});
+
+describe("conformance: scenarios", () => {
+  const dir = suiteFile("scenarios/");
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".json"))) {
+    const scenario = JSON.parse(readFileSync(new URL(file, dir), "utf8")) as Scenario;
+    const { publicKey } = publicKeyFor(scenario.sdkKey);
+    check(scenario.id, `${scenario.id}: ${scenario.title}`, scenario.requires, [publicKey], (t, lines, known) =>
+      runChecked(t, scenario, lines, known),
+    );
   }
 });
 
