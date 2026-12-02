@@ -80,7 +80,7 @@ export async function runScenario(
   const failed: Outcome["failed"] = [];
   let provider: SateeWebProvider | undefined;
   let client: Client | undefined;
-  const context: EvaluationContext = {};
+  let context: EvaluationContext = {};
   let startup: "running" | "completed" | undefined;
   const handlers = WATCHED.map(
     (type) =>
@@ -150,6 +150,7 @@ export async function runScenario(
               publicKey,
               pollIntervalMs: scenario.options?.pollIntervalMs,
               storage: scenario.options?.storage,
+              development: scenario.options?.development ?? false,
               logger: recordingLogger(lines),
               [testClock]: clock,
               [testPage]: page,
@@ -170,6 +171,11 @@ export async function runScenario(
             const entry = JSON.parse(text ?? "null") as { savedAt: number; body: string } | null;
             assert.equal(entry?.body, fixtureText(step.fixture as string), `${name}: stored file`);
             if (step.ageMs !== undefined) assert.equal(clock.now() - (entry?.savedAt ?? 0), step.ageMs, `${name}: age`);
+            break;
+          }
+          case "setContext": {
+            context = "targetingKey" in step ? { targetingKey: step.targetingKey as string } : {};
+            await OpenFeature.setContext(scenario.id, context);
             break;
           }
           case "hide":
@@ -227,6 +233,7 @@ export async function runScenario(
   } finally {
     if (client) for (const [type, handler] of handlers) client.removeHandler(type, handler);
     await OpenFeature.clearProviders();
+    await OpenFeature.clearContexts();
   }
   assert.equal(page.watchers, 0, `${scenario.id}: the provider stopped watching the page when closed`);
   return { skipped, notRun, failed };

@@ -79,3 +79,28 @@ describe("an accepted key", () => {
     assert.equal(OpenFeature.getClient().getBooleanValue("new-checkout", false), true);
   });
 });
+
+describe("the development warning", () => {
+  for (const [nodeEnv, warned] of [
+    [undefined, false],
+    ["development", true],
+    ["production", false],
+  ] as const) {
+    it(`follows the build's NODE_ENV (${String(nodeEnv)}) unless told otherwise`, async (t) => {
+      const previous = process.env.NODE_ENV;
+      if (nodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = nodeEnv;
+      t.after(() => {
+        if (previous === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = previous;
+      });
+      const { provider, lines } = setUp(t);
+      await OpenFeature.setProviderAndWait(provider);
+      const client = OpenFeature.getClient();
+      client.getBooleanValue("not-public", false);
+      client.getBooleanValue("not-public", false);
+      const warnings = lines.filter((line) => line.startsWith("warn:"));
+      assert.equal(warnings.length, warned ? 1 : 0, "one warning per key, and only in development");
+    });
+  }
+});

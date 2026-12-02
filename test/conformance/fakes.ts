@@ -25,6 +25,8 @@ export const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>([
   "non-string-targeting-key",
   "visibility",
   "storage",
+  "development-warning",
+  "context",
 ]);
 
 const publicPaths = new Map(

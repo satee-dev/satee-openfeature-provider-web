@@ -40,7 +40,24 @@ export type SateeWebProviderOptions = {
   /** Another host to read the public file from, such as a local server in tests. */
   baseUrl?: string;
   logger?: Logger;
+  /**
+   * Warn when code evaluates a key the public file lacks. Defaults to the build's development mode, read from
+   * `process.env.NODE_ENV` as bundlers set it, and to off where nothing sets it.
+   */
+  development?: boolean;
 };
+
+declare const process: { env: { NODE_ENV?: string } };
+// `process.env.NODE_ENV` is written out in full so that bundlers' defines replace it. Where nothing set it, the build
+// has no development mode, and where `process` does not exist at all, reading it throws.
+function inDevelopment(): boolean {
+  try {
+    const mode = process.env.NODE_ENV;
+    return mode !== undefined && mode !== "production";
+  } catch {
+    return false;
+  }
+}
 
 /** Lets tests run the provider on a virtual clock. */
 export const testClock: unique symbol = Symbol("satee.testClock");
@@ -84,7 +101,7 @@ const REAL_PAGE: Page = {
   },
 };
 
-type Episode = { kind: "error" | "stale" | "fatal"; message: string };
+type Episode = { kind: "error" | "stale" | "fatal"; message: string; errorCode?: ErrorCode };
 
 // Never the message of other errors: some engines put the URL, path ID included, in it.
 const describeFailure = (error: unknown) =>
@@ -118,11 +135,14 @@ export class SateeWebProvider implements Provider {
   // Whether the held flags came from the stored copy: the first file from the network replaces them whatever its
   // revision, since a floor taken from storage would outlive a reload.
   #fromCopy = false;
+  readonly #development: boolean;
+  readonly #warned = new Set<string>();
   #episode: Episode | undefined;
 
   // Never throws, since a page often creates its provider as a module loads: a refused key is reported at start.
   constructor(options: SateeWebProviderOptions) {
-    const { publicKey, pollIntervalMs, baseUrl, logger, storage } = options ?? {};
+    const { publicKey, pollIntervalMs, baseUrl, logger, storage, development } = options ?? {};
+    this.#development = typeof development === "boolean" ? development : inDevelopment();
     this.#key = checkPublicKey(publicKey);
     const body = "body" in this.#key ? this.#key.body : "";
     const path = publicFilePath(body);
@@ -227,6 +247,19 @@ export class SateeWebProvider implements Provider {
       this.#logger.debug("Satee: removed a stored copy that is not a valid flag file");
       this.#copy?.remove();
     }
+  }
+
+  // The web SDK sets the status to READY on every context change, after this returns. Evaluation needs nothing reloaded,
+  // so the only work is to report a problem that is still going on again, once the SDK has reset the status.
+  onContextChange(): void {
+    const episode = this.#episode;
+    if (!episode) return;
+    queueMicrotask(() => {
+      if (this.#episode !== episode) return;
+      const { message, errorCode } = episode;
+      if (episode.kind === "stale") this.events.emit(ProviderEvents.Stale, { message });
+      else this.events.emit(ProviderEvents.Error, { message, errorCode });
+    });
   }
 
   async onClose(): Promise<void> {
@@ -377,7 +410,7 @@ export class SateeWebProvider implements Provider {
     const current = this.#episode;
     if (current && (kind === "stale" || current.message === message)) return;
     if (kind === "fatal") {
-      this.#episode = { kind, message };
+      this.#episode = { kind, message, errorCode: ErrorCode.PROVIDER_FATAL };
       this.events.emit(ProviderEvents.Error, { message, errorCode: ErrorCode.PROVIDER_FATAL });
       return;
     }
@@ -390,11 +423,11 @@ export class SateeWebProvider implements Provider {
     }
     this.#logger.error(line);
     if (current?.kind === "error") {
-      this.#episode = { ...current, message };
+      current.message = message;
       return;
     }
     const errorCode = this.#held ? ErrorCode.GENERAL : ErrorCode.PROVIDER_NOT_READY;
-    this.#episode = { kind, message };
+    this.#episode = { kind, message, errorCode };
     this.events.emit(ProviderEvents.Error, { message, errorCode });
   }
 
@@ -490,6 +523,13 @@ export class SateeWebProvider implements Provider {
     if ("refused" in this.#key) return error(ErrorCode.PROVIDER_FATAL);
     const held = this.#held;
     if (!held) return error(ErrorCode.PROVIDER_NOT_READY);
-    return evaluate(held.flags.get(key), type, defaultValue, context?.targetingKey) as ResolutionDetails<T>;
+    const flag = held.flags.get(key);
+    if (!flag && this.#development && !this.#warned.has(key)) {
+      this.#warned.add(key);
+      this.#logger.warn(
+        `Satee: "${key}" is not in the public file, so it returns the default value set in your code. The flag may not be public: tick Public on its edit page in Satee.`,
+      );
+    }
+    return evaluate(flag, type, defaultValue, context?.targetingKey) as ResolutionDetails<T>;
   }
 }

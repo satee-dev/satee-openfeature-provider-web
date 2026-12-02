@@ -59,7 +59,7 @@
     {
       "name": "CommonJS",
       "path": "dist/index.cjs",
-      "limit": "6.5 kB",
+      "limit": "7 kB",
       "gzip": true
     }
   ],
