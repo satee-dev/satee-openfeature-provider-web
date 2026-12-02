@@ -10,7 +10,7 @@ import {
   type ResolutionDetails,
 } from "@openfeature/web-sdk";
 import { SateeWebProvider } from "../../src/index.ts";
-import { testClock } from "../../src/provider.ts";
+import { testClock, testPage } from "../../src/provider.ts";
 import { suiteFile } from "../suite.ts";
 import { VirtualClock } from "../virtual-clock.ts";
 import {
@@ -19,6 +19,7 @@ import {
   type Capability,
   categoryOf,
   type FakeFlagServer,
+  FakePage,
   type LogLine,
   publicKeyFor,
   type RecordedRequest,
@@ -56,6 +57,7 @@ export async function runScenario(
   known: ReadonlySet<string> = new Set(),
 ): Promise<Outcome> {
   const clock = new VirtualClock();
+  const page = new FakePage(scenario.page?.visibility !== "hidden");
   const { publicKey, path } = publicKeyFor(scenario.sdkKey);
   const events: SeenEvent[] = [];
   const seen = { requests: 0, events: 0, logs: 0 };
@@ -135,6 +137,7 @@ export async function runScenario(
               pollIntervalMs: scenario.options?.pollIntervalMs,
               logger: recordingLogger(lines),
               [testClock]: clock,
+              [testPage]: page,
             } as never);
             startup = "running";
             const ready = OpenFeature.setProviderAndWait(scenario.id, provider);
@@ -143,6 +146,10 @@ export async function runScenario(
             ready.finally(() => (startup = "completed")).catch(() => {});
             break;
           }
+          case "hide":
+          case "show":
+            page.set(step.step === "show");
+            break;
           case "advance": {
             const target = clock.now() + (step.ms as number);
             while (clock.fireNext(target)) await settle();
@@ -195,6 +202,7 @@ export async function runScenario(
     if (client) for (const [type, handler] of handlers) client.removeHandler(type, handler);
     await OpenFeature.clearProviders();
   }
+  assert.equal(page.watchers, 0, `${scenario.id}: the provider stopped watching the page when closed`);
   return { skipped, notRun, failed };
 }
 

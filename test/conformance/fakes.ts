@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { inspect } from "node:util";
 import type { Logger } from "@openfeature/web-sdk";
+import type { Page } from "../../src/provider.ts";
 import { readSuiteJson } from "../suite.ts";
 
 export type Capability =
@@ -21,6 +22,7 @@ export const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>([
   "stale",
   "logs",
   "non-string-targeting-key",
+  "visibility",
 ]);
 
 const publicPaths = new Map(
@@ -125,5 +127,26 @@ export function assertNoLeaks(lines: LogLine[], publicKey: string, path: string 
   );
   for (const { level, message } of lines) {
     for (const secret of secrets) assert.ok(!message.includes(secret), `a ${level} line leaks a secret: ${message}`);
+  }
+}
+
+/** A page the harness hides and shows. */
+export class FakePage implements Page {
+  #visible: boolean;
+  readonly #listeners = new Set<() => void>();
+  constructor(visible: boolean) {
+    this.#visible = visible;
+  }
+  visible = () => this.#visible;
+  watch = (listener: () => void) => {
+    this.#listeners.add(listener);
+    return () => void this.#listeners.delete(listener);
+  };
+  get watchers() {
+    return this.#listeners.size;
+  }
+  set(visible: boolean) {
+    this.#visible = visible;
+    for (const listener of this.#listeners) listener();
   }
 }

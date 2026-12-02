@@ -23,6 +23,8 @@ const STARTUP_RETRY_MS = 1000;
 const KEY_ERROR_BACK_OFF_MS = 60_000;
 const REQUEST_MS = 5000;
 const STALE_MARGIN_MS = 3 * REQUEST_MS;
+const SHOWN_STALE_DELAY_MS = REQUEST_MS;
+const LATE_TIMER_MS = 1000;
 const NOT_LOADED_MESSAGE = "Could not load flags yet";
 const STALE_MESSAGE = "Could not refresh flags; serving the last good values";
 const REFUSED_MESSAGE = "Request refused (403). Check the public key and the base URL.";
@@ -55,6 +57,27 @@ type PollResult =
   | { kind: "refused"; status: 403 | 404 }
   | { kind: "failed"; reason: string; ignoredFile?: boolean; retryAfterMs?: number | undefined };
 type Finished = { result: PollResult; finishedAt: number };
+/** Lets tests stand in for the page's visibility. */
+export const testPage: unique symbol = Symbol("satee.testPage");
+export type Page = {
+  visible(): boolean;
+  /** Calls `listener` whenever the page may have become visible or hidden, until the returned function is called. */
+  watch(listener: () => void): () => void;
+};
+// Where there is no document, as in a worker or on a server, the page counts as visible.
+const REAL_PAGE: Page = {
+  visible: () => typeof document === "undefined" || document.visibilityState !== "hidden",
+  watch(listener) {
+    if (typeof document === "undefined") return () => {};
+    document.addEventListener("visibilitychange", listener);
+    globalThis.addEventListener?.("pageshow", listener);
+    return () => {
+      document.removeEventListener("visibilitychange", listener);
+      globalThis.removeEventListener?.("pageshow", listener);
+    };
+  },
+};
+
 type Episode = { kind: "error" | "stale" | "fatal"; message: string };
 
 // Never the message of other errors: some engines put the URL, path ID included, in it.
@@ -74,13 +97,17 @@ export class SateeWebProvider implements Provider {
   readonly #logger: Logger;
   readonly #pollIntervalMs: number;
   readonly #clock: Clock;
+  readonly #page: Page;
   #run = new AbortController();
   #held: FlagSet | undefined;
   #rejected: { bytes: Uint8Array; reason: string } | undefined;
   #pollTimer: unknown;
   #staleTimer: unknown;
   #lastFailure: string | undefined;
-  #lastSuccessAt = 0;
+  #lastSuccessAt: number | undefined;
+  #nextPoll: { dueAt: number; signal: AbortSignal } | undefined;
+  #staleFloor = 0;
+  #stopWatching = () => {};
   #episode: Episode | undefined;
 
   // Never throws, since a page often creates its provider as a module loads: a refused key is reported at start.
@@ -91,7 +118,9 @@ export class SateeWebProvider implements Provider {
     this.#url = `${String(baseUrl ?? "https://flags.satee.dev").replace(/\/+$/, "")}${publicFilePath(body)}`;
     this.#keyHint = `key ending ${body.slice(-4)}`;
     this.#logger = new SafeLogger(logger ?? new DefaultLogger());
-    this.#clock = (options as { [testClock]?: Clock } | undefined)?.[testClock] ?? REAL_CLOCK;
+    const seams = options as { [testClock]?: Clock; [testPage]?: Page } | undefined;
+    this.#clock = seams?.[testClock] ?? REAL_CLOCK;
+    this.#page = seams?.[testPage] ?? REAL_PAGE;
     const interval = typeof pollIntervalMs === "number" && Number.isFinite(pollIntervalMs) ? pollIntervalMs : 5000;
     this.#pollIntervalMs = Math.min(MAX_TIMER_MS, Math.max(MIN_POLL_MS, interval));
   }
@@ -112,14 +141,14 @@ export class SateeWebProvider implements Provider {
         }
       }, 0);
     const held = this.#held;
-    if (held)
-      afterStart(() => this.#held === held && this.#armStaleTimer(signal, this.#lastSuccessAt + this.#staleBoundMs()));
+    if (held) afterStart(() => this.#held === held && this.#armStaleTimer(signal));
     if ("refused" in this.#key) {
       const message = REFUSAL_MESSAGES[this.#key.refused];
       this.#logger.error(`Satee: ${message}`);
       afterStart(() => this.#begin("fatal", message));
       return;
     }
+    this.#stopWatching = this.#page.watch(() => this.#visibilityChanged(signal));
     const deadline = this.#clock.now() + STARTUP_MS;
     let endWait = () => {};
     const waitRunsOut = new Promise<undefined>((resolve) => {
@@ -164,6 +193,14 @@ export class SateeWebProvider implements Provider {
     this.#run.abort();
     this.#clock.clearTimeout(this.#pollTimer);
     this.#clock.clearTimeout(this.#staleTimer);
+    this.#stopWatching();
+  }
+
+  #visibilityChanged(signal: AbortSignal): void {
+    if (signal.aborted) return;
+    if (this.#page.visible()) this.#staleFloor = this.#clock.now() + SHOWN_STALE_DELAY_MS;
+    this.#armPoll();
+    this.#armStaleTimer(signal);
   }
 
   #sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -186,10 +223,21 @@ export class SateeWebProvider implements Provider {
   // Each start owns its signal, so a poll that outlives a close cannot revive polling after a restart.
   #scheduleNextPoll(signal: AbortSignal, { result, finishedAt }: Finished): void {
     if (signal.aborted) return;
-    const dueAt = finishedAt + this.#delayAfter(result, this.#pollIntervalMs);
+    this.#nextPoll = { dueAt: finishedAt + this.#delayAfter(result, this.#pollIntervalMs), signal };
+    this.#armPoll();
+  }
+
+  // Polls only while the page is visible; a poll that fell due while it was hidden goes out as soon as it is shown.
+  #armPoll(): void {
+    this.#clock.clearTimeout(this.#pollTimer);
+    const next = this.#nextPoll;
+    if (!next || next.signal.aborted || !this.#page.visible()) return;
     this.#pollTimer = this.#clock.setTimeout(
-      async () => this.#settle(await this.#poll(signal), signal, false),
-      Math.max(0, dueAt - this.#clock.now()),
+      async () => {
+        this.#nextPoll = undefined;
+        this.#settle(await this.#poll(next.signal), next.signal, false);
+      },
+      Math.max(0, next.dueAt - this.#clock.now()),
     );
   }
 
@@ -203,14 +251,21 @@ export class SateeWebProvider implements Provider {
     return this.#pollIntervalMs + this.#keyErrorBackOffMs() + STALE_MARGIN_MS;
   }
 
-  // Re-armed until due, since a timer longer than MAX_TIMER_MS would fire at once.
-  #armStaleTimer(signal: AbortSignal, dueAt: number): void {
+  // Never while the page is hidden, and never sooner than a request timeout after it is shown, so the poll sent on
+  // showing it has its chance. A timer that fires late, as on a device waking from sleep, counts as the page being shown.
+  #armStaleTimer(signal: AbortSignal): void {
     this.#clock.clearTimeout(this.#staleTimer);
-    if (signal.aborted) return;
+    if (signal.aborted || this.#lastSuccessAt === undefined || !this.#page.visible()) return;
+    const dueAt = Math.max(this.#lastSuccessAt + this.#staleBoundMs(), this.#staleFloor);
+    // Re-armed until due, since a timer longer than MAX_TIMER_MS would fire at once.
     const wait = Math.min(MAX_TIMER_MS, Math.max(0, dueAt - this.#clock.now()));
+    const firesAt = this.#clock.now() + wait;
     this.#staleTimer = this.#clock.setTimeout(() => {
       if (signal.aborted) return;
-      if (this.#clock.now() < dueAt) return this.#armStaleTimer(signal, dueAt);
+      const now = this.#clock.now();
+      const late = now > firesAt + LATE_TIMER_MS;
+      if (late) this.#staleFloor = now + SHOWN_STALE_DELAY_MS;
+      if (late || now < dueAt) return this.#armStaleTimer(signal);
       try {
         this.#begin("stale", STALE_MESSAGE, this.#lastFailure);
       } catch {
@@ -234,7 +289,7 @@ export class SateeWebProvider implements Provider {
     if (result.kind === "loaded") {
       this.#lastFailure = undefined;
       this.#lastSuccessAt = finishedAt;
-      this.#armStaleTimer(signal, finishedAt + this.#staleBoundMs());
+      this.#armStaleTimer(signal);
     }
     try {
       this.#report(result, atStartup);

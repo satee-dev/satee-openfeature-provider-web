@@ -42,6 +42,11 @@ function setUp(t: TestContext, first: { body: string } | { status: number }) {
     provider,
     advance,
     settle,
+    /** Moves the clock as a sleeping device does, so every timer due meanwhile fires late. */
+    sleep: async (ms: number) => {
+      clock.moveTo(clock.now() + ms);
+      await settle();
+    },
     requests: () => requests,
     serve: (next: typeof answer) => {
       answer = next;
@@ -100,4 +105,18 @@ it("reports STALE after a restart that keeps the held flags while every poll fai
   await advance(1);
   assert.equal(client.providerStatus, ProviderStatus.STALE, "80 s after the last good file");
   assert.equal(client.getBooleanValue("new-checkout", false), true);
+});
+
+it("after the device sleeps past the stale bound, gives the poll sent on waking a request timeout before STALE", async (t) => {
+  const { provider, serve, settle, advance, sleep } = setUp(t, { body: file(1, "on") });
+  await OpenFeature.setProviderAndWait(provider);
+  await settle();
+  serve({ status: 500 });
+  await sleep(10 * 60_000);
+  const client = OpenFeature.getClient();
+  assert.equal(client.providerStatus, ProviderStatus.READY, "a late timer counts as the page being shown");
+  await advance(4999);
+  assert.equal(client.providerStatus, ProviderStatus.READY);
+  await advance(1);
+  assert.equal(client.providerStatus, ProviderStatus.STALE);
 });
