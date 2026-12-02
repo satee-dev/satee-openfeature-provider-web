@@ -1,0 +1,79 @@
+{
+  "name": "@satee/openfeature-web-provider",
+  "version": "0.0.0",
+  "description": "OpenFeature provider for reading Satee feature flags in the browser",
+  "keywords": [
+    "openfeature",
+    "feature-flags",
+    "browser",
+    "satee"
+  ],
+  "homepage": "https://github.com/satee-dev/satee-openfeature-provider-web#readme",
+  "bugs": "https://github.com/satee-dev/satee-openfeature-provider-web/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/satee-dev/satee-openfeature-provider-web.git"
+  },
+  "license": "MIT",
+  "author": "Satee",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.cts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "build": "node scripts/build.ts",
+    "size": "size-limit",
+    "check:types": "attw --pack ."
+  },
+  "size-limit": [
+    {
+      "name": "ESM",
+      "path": "dist/index.js",
+      "limit": "6.5 kB",
+      "gzip": true
+    },
+    {
+      "name": "CommonJS",
+      "path": "dist/index.cjs",
+      "limit": "6.5 kB",
+      "gzip": true
+    }
+  ],
+  "devDependencies": {
+    "@arethetypeswrong/cli": "0.18.5",
+    "@biomejs/biome": "2.6.9",
+    "@openfeature/core": "1.12.0",
+    "@openfeature/web-sdk": "1.10.0",
+    "@size-limit/preset-small-lib": "14.3.0",
+    "@types/node": "22.20.7",
+    "esbuild": "0.28.2",
+    "size-limit": "14.3.0",
+    "typescript": "7.0.2"
+  },
+  "peerDependencies": {
+    "@openfeature/web-sdk": "^1.9.0"
+  }
+}
