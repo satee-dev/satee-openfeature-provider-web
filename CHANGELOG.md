@@ -9,3 +9,4 @@
 - Polls every 5 seconds while the page is visible, keeps a copy of the flags in `localStorage` for the next page load
   (opt out with `storage: false`), and reports `Stale` and `Error` as the README describes.
 - Warns in development builds about keys the public file lacks.
+- Passes conformance suite v0.7.0.

@@ -167,8 +167,8 @@ npm run check:types
 ```
 
 `npm test` reads data from the shared
-[provider conformance suite](https://github.com/satee-dev/satee-openfeature-provider-conformance), pinned as a git
-submodule in `test/conformance-suite`. Run `git submodule update --init` once after cloning.
+[provider conformance suite](https://github.com/satee-dev/satee-openfeature-provider-conformance), pinned at v0.7.0 as a
+git submodule in `test/conformance-suite`. Run `git submodule update --init` once after cloning.
 
 A separate CI job loads a test page in Chromium, Firefox and WebKit, with the flag host blocked, hanging or refusing,
 and with storage working, blocked, missing or full. Run it after `npm run build`:
