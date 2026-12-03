@@ -110,6 +110,35 @@ test("serves the flags with plain requests only, then from the stored copy when 
   expect(errors).toEqual([]);
 });
 
+const RETRY_AFTER_CASES = [
+  {
+    title: "waits the 3 s a 429's Retry-After asks for when the host exposes the header",
+    expose: { "access-control-expose-headers": "Retry-After" },
+    within: [2900, Number.POSITIVE_INFINITY],
+  },
+  {
+    title: "waits the usual 1 s after a 429 when the host does not expose Retry-After",
+    expose: {},
+    within: [900, 2000],
+  },
+] as const;
+
+for (const { title, expose, within } of RETRY_AFTER_CASES) {
+  test(title, async ({ page }) => {
+    flagServer.serve(fixture("valid/r42.json"));
+    flagServer.answerNext({ status: 429, headers: { "retry-after": "3", ...expose } });
+    flagServer.seen.length = 0;
+    const errors = await open(page, { storage: "off" });
+    await expect(page.locator("#flag")).toHaveText("on", { timeout: 10_000 });
+    const [first, retry] = flagServer.seen.filter((r) => r.url === PUBLIC_PATH);
+    if (!first || !retry) throw new Error("the provider did not retry");
+    const wait = retry.at - first.at;
+    expect(wait).toBeGreaterThanOrEqual(within[0]);
+    expect(wait).toBeLessThan(within[1]);
+    expect(errors).toEqual([]);
+  });
+}
+
 test("buckets the 10,000-key vector exactly like the other providers", async ({ page }) => {
   type ManyKeys = {
     flag: string;

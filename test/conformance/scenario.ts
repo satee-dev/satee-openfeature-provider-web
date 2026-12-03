@@ -140,8 +140,10 @@ export async function runScenario(
             if (step.file) {
               const { fixture } = step.file as { fixture: string };
               server.answer = { file: { bytes: readFileSync(suiteFile(`fixtures/flag-files/${fixture}`)) } };
-            } else if (step.status) server.answer = { status: step.status as number };
-            else if (step.hang) server.answer = { hang: true };
+            } else if (step.status) {
+              server.answer = { status: step.status as number };
+              if ("retryAfter" in step) server.answer.retryAfter = retryAfterHeader(step.retryAfter, clock);
+            } else if (step.hang) server.answer = { hang: true };
             else throw new Error(`${name}: nothing to serve`);
             break;
           }
@@ -237,6 +239,13 @@ export async function runScenario(
   }
   assert.equal(page.watchers, 0, `${scenario.id}: the provider stopped watching the page when closed`);
   return { skipped, notRun, failed };
+}
+
+/** The header a serve step's retryAfter asks for, as it reads at the virtual time of each response. */
+function retryAfterHeader(value: unknown, clock: VirtualClock): () => string {
+  if (typeof value === "string") return () => value;
+  const { dateInSeconds } = value as { dateInSeconds: number };
+  return () => new Date(clock.now() + dateInSeconds * 1000).toUTCString();
 }
 
 function required<T>(value: T | undefined, name: string): T {

@@ -23,6 +23,7 @@ export const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>([
   "stale",
   "logs",
   "non-string-targeting-key",
+  "retry-after",
   "visibility",
   "storage",
   "development-warning",
@@ -47,10 +48,13 @@ export function publicKeyFor(serverKey: string): { publicKey: string; path: stri
   return { publicKey: `satee_client_${body}`, path: publicPaths.get(body) };
 }
 
-type Answer = { file: { bytes: Uint8Array } } | { status: number; retryAfter?: unknown } | { hang: true };
+type Answer = { file: { bytes: Uint8Array } } | { status: number; retryAfter?: () => string } | { hang: true };
 export type RecordedRequest = { method: string; url: URL; init: RequestInit };
 
-/** Stands in for the global fetch as page script sees it: no ETag, so never a 304, and no Retry-After. */
+/**
+ * Stands in for the global fetch as page script sees it once the flag host exposes Retry-After: no ETag, so never a
+ * 304, and a Retry-After header where the answer gives one.
+ */
 export class FakeFlagServer {
   answer: Answer | undefined;
   readonly requests: RecordedRequest[] = [];
@@ -66,7 +70,10 @@ export class FakeFlagServer {
     if ("file" in answer) {
       return this.#answer(answer.file.bytes, { status: 200, headers: { "content-type": "application/json" } });
     }
-    if ("status" in answer) return this.#answer(new Uint8Array(), { status: answer.status });
+    if ("status" in answer) {
+      const headers = answer.retryAfter ? { "retry-after": answer.retryAfter() } : undefined;
+      return this.#answer(new Uint8Array(), { status: answer.status, headers });
+    }
     const signal = init.signal;
     return new Promise((_, reject) => {
       if (signal?.aborted) reject(signal.reason);
