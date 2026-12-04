@@ -1,6 +1,7 @@
 # @satee/openfeature-web-provider
 
 An [OpenFeature](https://openfeature.dev) provider for reading [Satee](https://satee.dev) feature flags in the browser.
+Setting it up in an app is covered in the [browser guide](https://satee.dev/docs/browser/) on satee.dev.
 
 It adds about 6 kB minified and gzipped to your bundle, and CI fails any change that takes its ES module build above
 6.5 kB. On top of that comes `@openfeature/web-sdk`, about 7 kB. It has no other dependencies.

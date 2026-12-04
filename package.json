@@ -4,11 +4,15 @@
   "description": "OpenFeature provider for reading Satee feature flags in the browser",
   "keywords": [
     "openfeature",
+    "openfeature-provider",
+    "openfeature-web",
     "feature-flags",
+    "feature-flag",
+    "feature-toggles",
     "browser",
     "satee"
   ],
-  "homepage": "https://github.com/satee-dev/satee-openfeature-provider-web#readme",
+  "homepage": "https://satee.dev/docs/browser/",
   "bugs": "https://github.com/satee-dev/satee-openfeature-provider-web/issues",
   "repository": {
     "type": "git",
