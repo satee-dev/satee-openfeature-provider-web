@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1
+
+- The npm page links to the browser guide at https://satee.dev/docs/browser/. No change to the code.
+
 ## 0.1.0
 
 - First release: `SateeWebProvider` for the OpenFeature web SDK, reading the public flag file with a public key
