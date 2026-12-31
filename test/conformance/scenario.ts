@@ -279,9 +279,14 @@ function checkEvaluation(
   const flag = step.flag as string;
   const fallback = step.default as never;
   const type = step.type as "boolean" | "string" | "number" | "object";
-  // The web SDK holds one context, so a step with another targeting key asks the provider as the SDK would.
-  const context = "targetingKey" in step ? ({ targetingKey: step.targetingKey } as EvaluationContext) : {};
-  const throughSdk = context.targetingKey === held.targetingKey;
+  const attributes = (step.attributes ?? {}) as EvaluationContext;
+  const context = {
+    ...attributes,
+    ...("targetingKey" in step ? { targetingKey: step.targetingKey } : {}),
+  } as EvaluationContext;
+  // The web SDK holds one context, which never has attributes here, so a step with another one asks the provider as the
+  // SDK would.
+  const throughSdk = context.targetingKey === held.targetingKey && Object.keys(attributes).length === 0;
   const typed = type.charAt(0).toUpperCase() + type.slice(1);
   let details: { value: unknown; reason?: string; variant?: string; errorCode?: string };
   if (throughSdk) {

@@ -1,11 +1,14 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, type Page, test } from "@playwright/test";
 import { build } from "esbuild";
+import type { Report } from "./node-stand-ins.ts";
 import { type Seen, startFlagServer, startPageServer } from "./servers.ts";
 
 const suite = (path: string) => new URL(`../conformance-suite/${path}`, import.meta.url);
 const fixture = (name: string) => readFileSync(suite(`fixtures/flag-files/${name}`), "utf8");
-const PUBLIC_PATH = "/v2/c51592ec9a9486ce36157ffb2d31d0e8/flags.json";
+const PUBLIC_PATH = "/v3/c51592ec9a9486ce36157ffb2d31d0e8/flags.json";
 
 type SateeWindow = {
   satee: {
@@ -161,4 +164,35 @@ test("buckets the 10,000-key vector exactly like the other providers", async ({ 
     expect(mismatches, `share ${share}`).toEqual([]);
   }
   expect(errors).toEqual([]);
+});
+
+test("passes the conformance checks", async ({ page }) => {
+  test.setTimeout(120_000);
+  const standIns = new URL("node-stand-ins.ts", import.meta.url).pathname;
+  const { outputFiles } = await build({
+    entryPoints: [new URL("../conformance.test.ts", import.meta.url).pathname],
+    bundle: true,
+    format: "iife",
+    write: false,
+    define: { "import.meta.url": '"file:///"' },
+    alias: Object.fromEntries(["test", "assert/strict", "fs", "util"].map((name) => [`node:${name}`, standIns])),
+  });
+  const suiteFiles = Object.fromEntries(
+    ["vectors", "fixtures", "scenarios"].flatMap((dir) =>
+      readdirSync(suite(dir), { recursive: true, withFileTypes: true })
+        .filter((entry) => entry.isFile())
+        .map((entry) => {
+          const path = join(entry.parentPath, entry.name);
+          return [relative(fileURLToPath(suite("")), path), readFileSync(path, "base64")];
+        }),
+    ),
+  );
+  await page.goto("about:blank");
+  await page.evaluate((files) => Object.assign(window, { suiteFiles: files }), suiteFiles);
+  await page.addScriptTag({ content: outputFiles[0]?.text });
+  const report = await page.evaluate(() => (window as unknown as { runTests: () => Promise<Report> }).runTests());
+  expect(report.failed).toEqual([]);
+  expect(report.skipped.filter((name) => !name.endsWith("(needs request-headers)"))).toEqual([]);
+  const scenarios = Object.keys(suiteFiles).filter((path) => path.startsWith("scenarios/"));
+  expect(report.passed).toBeGreaterThan(2 * scenarios.length);
 });

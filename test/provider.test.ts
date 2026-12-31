@@ -4,10 +4,20 @@ import { type Logger, OpenFeature, ProviderStatus } from "@openfeature/web-sdk";
 import { SateeWebProvider } from "../src/index.ts";
 
 const PUBLIC_KEY = "satee_client_7Rq2mXv9KpL4nTz8WbY3cHd6";
-const PATH = "/v2/c51592ec9a9486ce36157ffb2d31d0e8/flags.json";
+const PATH = "/v3/c51592ec9a9486ce36157ffb2d31d0e8/flags.json";
 const FILE = JSON.stringify({
   metadata: { revision: 1 },
-  flags: { "new-checkout": { state: "ENABLED", variants: { on: true, off: false }, defaultVariant: "on" } },
+  flags: {
+    "new-checkout": { state: "ENABLED", variants: { on: true, off: false }, defaultVariant: "on" },
+    "for-beta": {
+      state: "ENABLED",
+      variants: { on: true, off: false },
+      defaultVariant: "off",
+      targeting: {
+        if: [{ some: [{ merge: [{ var: "groups" }] }, { or: [{ "===": [{ var: "" }, "beta"] }] }] }, "on", null],
+      },
+    },
+  },
 });
 
 type Sent = { url: string; init: RequestInit | undefined };
@@ -24,7 +34,10 @@ function setUp(t: TestContext, { publicKey }: { publicKey: unknown } = { publicK
   return { provider: new SateeWebProvider({ publicKey, logger } as never), sent, lines };
 }
 
-afterEach(() => OpenFeature.clearProviders());
+afterEach(async () => {
+  await OpenFeature.clearProviders();
+  await OpenFeature.clearContexts();
+});
 
 describe("a refused key", () => {
   it("is never thrown, even with no options at all", () => {
@@ -78,6 +91,18 @@ describe("an accepted key", () => {
     await OpenFeature.setProviderAndWait(provider);
     assert.equal(OpenFeature.getClient().getBooleanValue("new-checkout", false), true);
   });
+});
+
+it("matches rules on the attributes of the context the SDK holds, without another request", async (t) => {
+  const { provider, sent } = setUp(t);
+  await OpenFeature.setProviderAndWait(provider);
+  const client = OpenFeature.getClient();
+  assert.equal(client.getBooleanValue("for-beta", true), false);
+  await OpenFeature.setContext({ groups: ["staff", "beta"] });
+  assert.equal(client.getBooleanValue("for-beta", false), true);
+  await OpenFeature.setContext({ groups: ["staff"] });
+  assert.equal(client.getBooleanValue("for-beta", true), false);
+  assert.equal(sent.length, 1);
 });
 
 describe("the development warning", () => {

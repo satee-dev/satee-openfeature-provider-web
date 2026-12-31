@@ -1,7 +1,18 @@
 import { bucketingPrefix } from "./rollout.ts";
+import { isObject, onlyMember, type Rule, readRules } from "./targeting.ts";
 
-/** A Satee flag as read from a file: whether it is enabled, its value for everyone, and its rollout if it has one. */
-export type Flag = { readonly enabled: boolean; readonly on: boolean; readonly rollout?: Rollout };
+/**
+ * A Satee flag as read from a file: whether it is enabled, its value for everyone, the rules that turn it on, and the
+ * rollout, if it has one, for whoever no rule matches. `targeting` is the JSON the rules and the rollout were read
+ * from, which tells whether they changed.
+ */
+export type Flag = {
+  readonly enabled: boolean;
+  readonly on: boolean;
+  readonly rules: readonly Rule[];
+  readonly rollout?: Rollout;
+  readonly targeting?: string;
+};
 /** A flag on for the targeting keys whose bucket is below `share`; `prefix` is the flag's `bucketingPrefix`. */
 export type Rollout = { readonly share: number; readonly prefix: Uint8Array };
 export type FlagSet = { readonly revision: number; readonly flags: ReadonlyMap<string, Flag> };
@@ -9,9 +20,6 @@ export type FlagSet = { readonly revision: number; readonly flags: ReadonlyMap<s
 export class FlagFileError extends Error {
   override name = "FlagFileError";
 }
-
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
 
 // JSON.parse keeps the last of two members with the same name, where other parsers keep the first or refuse the
 // file, so providers in other languages would serve different flags from it. Expects text JSON.parse accepted.
@@ -47,15 +55,29 @@ const isWeight = (bucket: unknown, variant: string): bucket is [string, number] 
   bucket[1] >= 0 &&
   bucket[1] <= 100;
 
-// The only targeting a Satee flag may carry, written one way so that every provider reads it alike. Returns the
-// share of a rollout, or undefined for any other targeting.
+/** The share of a rollout, or undefined for anything that is not exactly one. */
 function shareOf(targeting: unknown): number | undefined {
-  if (!isObject(targeting) || Object.keys(targeting).length !== 1 || !Object.hasOwn(targeting, "fractional")) return;
-  const buckets = targeting.fractional;
+  const buckets = onlyMember(targeting, "fractional");
   if (!Array.isArray(buckets) || buckets.length !== 2) return;
   const [on, off] = buckets;
   if (!isWeight(on, "on") || !isWeight(off, "off") || on[1] + off[1] !== 100) return;
   return on[1];
+}
+
+// A Satee flag's targeting is a rollout, or rules followed by a rollout or null, each written one way so that every
+// provider reads it alike.
+function readTargeting(key: string, targeting: unknown): Pick<Flag, "rules" | "rollout"> | undefined {
+  const branches = onlyMember(targeting, "if");
+  if (!Array.isArray(branches)) return readRollout(key, targeting, []);
+  const rules = readRules(branches.slice(0, -1));
+  if (!rules) return;
+  const last: unknown = branches.at(-1);
+  return last === null ? { rules } : readRollout(key, last, rules);
+}
+
+function readRollout(key: string, rollout: unknown, rules: Rule[]) {
+  const share = shareOf(rollout);
+  if (share !== undefined) return { rules, rollout: { share, prefix: bucketingPrefix(key) } };
 }
 
 function readFlag(key: string, flag: unknown): Flag {
@@ -72,10 +94,10 @@ function readFlag(key: string, flag: unknown): Flag {
     throw new FlagFileError(`flag "${key}" is not a Satee flag`);
   }
   const read = { enabled: flag.state === "ENABLED", on: flag.defaultVariant === "on" };
-  if (!Object.hasOwn(flag, "targeting")) return read;
-  const share = shareOf(flag.targeting);
-  if (share === undefined || read.on) throw new FlagFileError(`flag "${key}" carries targeting other than a rollout`);
-  return { ...read, rollout: { share, prefix: bucketingPrefix(key) } };
+  if (!Object.hasOwn(flag, "targeting")) return { ...read, rules: [] };
+  const targeting = readTargeting(key, flag.targeting);
+  if (!targeting || read.on) throw new FlagFileError(`flag "${key}" carries targeting that is not a Satee flag's`);
+  return { ...read, ...targeting, targeting: JSON.stringify(flag.targeting) };
 }
 
 /** Checks a file and reads its flags. Throws a FlagFileError for a file it rejects as a whole. */
@@ -105,6 +127,6 @@ export function changedKeys(before: FlagSet["flags"], after: FlagSet["flags"]): 
     const was = before.get(key);
     const now = after.get(key);
     if (was === undefined || now === undefined || was.enabled !== now.enabled) return true;
-    return now.enabled && (was.on !== now.on || was.rollout?.share !== now.rollout?.share);
+    return now.enabled && (was.on !== now.on || was.targeting !== now.targeting);
   });
 }
