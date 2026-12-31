@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
+import type { EvaluationContext } from "@openfeature/web-sdk";
 import { evaluate, type FlagType } from "../src/evaluate.ts";
 import { changedKeys, FlagFileError, type FlagSet, parseFlagFile } from "../src/flag-file.ts";
 import { readSuiteJson, suiteFile } from "./suite.ts";
 
-type Expected = { value?: unknown; variant?: string; reason: string; rollout?: number };
+type Expected = { value?: unknown; variant?: string; reason: string; rollout?: number; targeted?: true };
 type Fixture =
   | { file: string; expect: "accepted"; flags: Record<string, Expected>; absent?: string[] }
   | { file: string; expect: "rejected"; rule: string };
@@ -13,7 +14,7 @@ type Fixture =
 const read = (fixture: string) =>
   new TextDecoder("utf-8", { ignoreBOM: true }).decode(readFileSync(suiteFile(`fixtures/flag-files/${fixture}`)));
 const answer = (set: FlagSet, key: string, type: FlagType, fallback: unknown, targetingKey?: unknown) =>
-  evaluate(set.flags.get(key), type, fallback, targetingKey);
+  evaluate(set.flags.get(key), type, fallback, { targetingKey } as EvaluationContext);
 
 describe("the suite's flag file fixtures", () => {
   const { fixtures } = readSuiteJson<{ fixtures: Fixture[] }>("fixtures/flag-files/manifest.json");
@@ -29,6 +30,10 @@ describe("the suite's flag file fixtures", () => {
       for (const [key, want] of Object.entries(fixture.flags)) {
         if (want.rollout !== undefined) {
           assert.equal(set.flags.get(key)?.rollout?.share, want.rollout, key);
+          continue;
+        }
+        if (want.targeted) {
+          assert.ok(set.flags.get(key)?.rules.length, key);
           continue;
         }
         const fallback = !want.value;
@@ -61,6 +66,15 @@ const rolledOut = (state: string, share: number) => ({
       ["off", 100 - share],
     ],
   },
+});
+
+const isOneOf = (attribute: string, values: string[]) => ({ in: [{ var: attribute }, values] });
+const contains = (attribute: string, values: string[]) => ({
+  some: [{ merge: [{ var: attribute }] }, { or: values.map((value) => ({ "===": [{ var: "" }, value] })) }],
+});
+const targeted = (state: string, conditions: unknown[], last: unknown = null) => ({
+  ...plain(state, "off"),
+  targeting: { if: [...conditions.flatMap((condition) => [condition, "on"]), last] },
 });
 
 describe("parseFlagFile", () => {
@@ -117,6 +131,12 @@ describe("evaluate", () => {
       reason: "TARGETING_MATCH",
     });
   });
+
+  it("matches rules only on attributes the context itself holds, not on inherited ones", () => {
+    const { flags: set } = parseFlagFile(file(1, { f: targeted("ENABLED", [isOneOf("plan", ["pro"])]) }));
+    const off = { value: false, variant: "off", reason: "DEFAULT" };
+    assert.deepEqual(evaluate(set.get("f"), "boolean", true, Object.create({ plan: "pro" })), off);
+  });
 });
 
 describe("changedKeys", () => {
@@ -147,6 +167,36 @@ describe("changedKeys", () => {
       "started",
       "switched",
     ]);
+  });
+
+  it("lists flags whose rules changed or that went to or from being targeted", () => {
+    const rule = isOneOf("plan", ["pro", "team"]);
+    const { targeting: rollout } = rolledOut("ENABLED", 10);
+    const before = flags({
+      value: targeted("ENABLED", [rule]),
+      fewerValues: targeted("ENABLED", [rule]),
+      attribute: targeted("ENABLED", [rule]),
+      condition: targeted("ENABLED", [rule]),
+      ruleAdded: targeted("ENABLED", [rule]),
+      targeted: plain("ENABLED", "off"),
+      rolloutKept: rolledOut("ENABLED", 10),
+      last: targeted("ENABLED", [rule], rollout),
+      same: targeted("ENABLED", [rule, contains("groups", ["beta"])], rollout),
+    });
+    const after = flags({
+      value: targeted("ENABLED", [isOneOf("plan", ["pro", "max"])]),
+      fewerValues: targeted("ENABLED", [isOneOf("plan", ["pro"])]),
+      attribute: targeted("ENABLED", [isOneOf("tier", ["pro", "team"])]),
+      condition: targeted("ENABLED", [contains("plan", ["pro", "team"])]),
+      ruleAdded: targeted("ENABLED", [rule, contains("groups", ["beta"])]),
+      targeted: targeted("ENABLED", [rule]),
+      rolloutKept: targeted("ENABLED", [rule], rollout),
+      last: targeted("ENABLED", [rule]),
+      same: targeted("ENABLED", [rule, contains("groups", ["beta"])], rollout),
+    });
+    const changed = ["attribute", "condition", "fewerValues", "last", "rolloutKept", "ruleAdded", "targeted", "value"];
+    assert.deepEqual(changedKeys(before, after).sort(), changed);
+    assert.deepEqual(changedKeys(after, before).sort(), changed);
   });
 
   it("leaves out a flag disabled in both files whose default changed", () => {

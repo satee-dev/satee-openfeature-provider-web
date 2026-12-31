@@ -530,6 +530,6 @@ export class SateeWebProvider implements Provider {
         `Satee: "${key}" is not in the public file, so it returns the default value set in your code. The flag may not be public: tick Public on its edit page in Satee.`,
       );
     }
-    return evaluate(flag, type, defaultValue, context?.targetingKey) as ResolutionDetails<T>;
+    return evaluate(flag, type, defaultValue, context ?? {}) as ResolutionDetails<T>;
   }
 }

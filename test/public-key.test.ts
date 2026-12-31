@@ -43,13 +43,13 @@ describe("checkPublicKey", () => {
 
 describe("publicFilePath", () => {
   it("gives the path the public file contract names for its example body", () => {
-    assert.equal(publicFilePath(BODY), "/v2/c51592ec9a9486ce36157ffb2d31d0e8/flags.json");
+    assert.equal(publicFilePath(BODY), "/v3/c51592ec9a9486ce36157ffb2d31d0e8/flags.json");
   });
 
   it("hashes the public label, never the server one", () => {
     for (const body of [BODY, "111111111111111111111111", "zzzzzzzzzzzzzzzzzzzzzzzz"]) {
       const id = createHash("sha256").update(`satee-public-flags-v1:${body}`).digest("hex").slice(0, 32);
-      assert.equal(publicFilePath(body), `/v2/${id}/flags.json`);
+      assert.equal(publicFilePath(body), `/v3/${id}/flags.json`);
     }
   });
 });

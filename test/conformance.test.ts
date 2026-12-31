@@ -198,7 +198,7 @@ describe("conformance: public path IDs", () => {
   }
 });
 
-type Expected = { value?: unknown; variant?: string; reason?: string; rollout?: number };
+type Expected = { value?: unknown; variant?: string; reason?: string; rollout?: number; targeted?: true };
 type Fixture =
   | { file: string; expect: "accepted"; flags: Record<string, Expected>; absent?: string[] }
   | { file: string; expect: "rejected"; rule: string };
@@ -225,6 +225,36 @@ type ManyKeys = {
 };
 const rolloutVectors = readSuiteJson<RolloutVectors>("vectors/rollout.json");
 const manyKeys = readSuiteJson<ManyKeys>("vectors/rollout-10000.json");
+
+type TargetingVector = {
+  id: string;
+  requires?: Capability[];
+  context: Record<string, unknown>;
+  expect: { value: boolean; variant: Variant; reason: string };
+};
+const targetedFlags = readSuiteJson<{ flags: { fixture: string; flag: string; vectors: TargetingVector[] }[] }>(
+  "vectors/targeting.json",
+).flags;
+
+/** Evaluates a targeted flag of a fixture with every context the vectors list for it. */
+function targetingSteps(fixture: string, flag: string): Step[] {
+  const vectors = targetedFlags.find((f) => f.fixture === fixture && f.flag === flag)?.vectors;
+  if (!vectors) throw new Error(`vectors/targeting.json has no flag ${flag} of ${fixture}`);
+  return vectors.map(({ id, requires, context, expect }): Step => {
+    const { targetingKey, ...attributes } = context;
+    return {
+      step: "evaluate",
+      about: `${flag} ${id}`,
+      flag,
+      type: "boolean",
+      ...("targetingKey" in context ? { targetingKey } : {}),
+      attributes,
+      ...(requires ? { requires } : {}),
+      default: !expect.value,
+      expect,
+    };
+  });
+}
 
 /** Evaluates a flag rolled out to `share` with every targeting key and keyless context the vectors list for it. */
 function rolloutSteps(flag: string, share: number): Step[] {
@@ -266,6 +296,7 @@ function evaluationSteps(fixture: string, flags: Record<string, Expected>, absen
   const definitions = flagsOf(fixture);
   const present = Object.entries(flags).flatMap(([flag, want]): Step[] => {
     if (want.rollout !== undefined) return rolloutSteps(flag, want.rollout);
+    if (want.targeted) return targetingSteps(fixture, flag);
     if (want.reason === "DISABLED") {
       const definition = definitions[flag];
       if (!definition) throw new Error(`${fixture} has no flag ${flag}`);
@@ -318,6 +349,14 @@ describe("conformance: flag file fixtures", () => {
     const served = manifest.fixtures.flatMap((f) => (f.expect === "accepted" ? [f.flags[manyKeys.flag]?.rollout] : []));
     for (const share of manyKeys.shares)
       assert.ok(served.includes(share), `a fixture rolls ${manyKeys.flag} out to ${share}`);
+  });
+  it("the suite lists targeting vectors, and a fixture serves each flag they evaluate", () => {
+    assert.ok(targetedFlags.length > 0);
+    for (const { fixture, flag, vectors } of targetedFlags) {
+      assert.ok(vectors.length > 0, `${fixture} ${flag} has vectors`);
+      const served = manifest.fixtures.find((f) => f.file === fixture);
+      assert.ok(served?.expect === "accepted" && served.flags[flag]?.targeted, `${fixture} serves ${flag} targeted`);
+    }
   });
   for (const fixture of manifest.fixtures) {
     const scenario: Scenario = {

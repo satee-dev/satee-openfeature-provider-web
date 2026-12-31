@@ -3,7 +3,7 @@
 An [OpenFeature](https://openfeature.dev) provider for reading [Satee](https://satee.dev) feature flags in the browser.
 Setting it up in an app is covered in the [browser guide](https://satee.dev/docs/browser/) on satee.dev.
 
-It adds about 6 kB minified and gzipped to your bundle, and CI fails any change that takes its ES module build above
+It adds about 6.5 kB minified and gzipped to your bundle, and CI fails any change that takes its ES module build above
 6.5 kB. On top of that comes `@openfeature/web-sdk`, about 7 kB. It has no other dependencies.
 
 ## Install
@@ -66,8 +66,38 @@ await OpenFeature.setContext({ targetingKey: String(user.id) });
 
 The bucketing runs in the page: the targeting key and the rest of the context never leave it. An evaluation with a
 targeting key returns the reason `TARGETING_MATCH`. Without one, or with an empty one or one that is not a string, a
-rolled-out flag returns `false`, the variant `off` and the reason `DEFAULT`, with no error code. A flag that is not
-rolled out returns the reason `STATIC`. Changing the context reloads nothing.
+rolled-out flag returns `false`, the variant `off` and the reason `DEFAULT`, with no error code. A flag that is neither
+rolled out nor targeted returns the reason `STATIC`. Changing the context reloads nothing.
+
+### Targeting rules
+
+A flag in the public file can carry rules that turn it on for some users before the percentage rollout applies to
+everyone else. A rule names one attribute of the evaluation context and the values it looks for, so pass the attributes
+your rules use, such as the user's groups, plan or tags, next to the targeting key:
+
+```js
+await OpenFeature.setContext({
+  targetingKey: String(user.id),
+  plan: "pro",
+  groups: ["beta", "staff"],
+});
+```
+
+- **"is one of"** matches when the attribute is a string equal to one of the rule's values.
+- **"contains"** matches when the attribute is a list with an entry equal to one of the rule's values. A single string
+  counts as a list of one entry; it is never searched for a value inside it.
+- **Values are compared as exact strings.** `pro` does not match `Pro`, and a number never matches, so pass a numeric ID
+  or attribute as a string, as `String(user.id)` does above.
+- **Attribute names are exact too**, and are read at the top level of the context only. `targetingKey` can be used in a
+  rule like any other attribute.
+
+A flag is on when any of its rules matches, with the reason `TARGETING_MATCH`, whether or not there is a targeting key.
+When none does, the flag's rollout decides as described above, and a flag without one returns `false`, the variant
+`off` and the reason `DEFAULT`. An attribute that is missing or of another type matches nothing and is never an error.
+
+The rules are matched in the page, and the attributes never leave it. The rules themselves are public: anyone with the
+public key, which is anyone who can open your page, can read a public flag's rules and all their values. Don't put
+emails, names or anything else that identifies a person in them; use groups, plans or tags instead.
 
 ## Options
 
@@ -88,8 +118,8 @@ If your site sets a Content Security Policy, allow the flag host: `connect-src h
 ## Privacy
 
 The provider sends nothing about the visitor. Each request is a plain `GET` of a public file, with no headers, no
-cookies and no referrer, and the browser sends no preflight. The evaluation context, targeting key included, stays in
-the page. The stored copy holds only the public file. The provider sets no cookies.
+cookies and no referrer, and the browser sends no preflight. The evaluation context, targeting key and attributes
+included, stays in the page. The stored copy holds only the public file. The provider sets no cookies.
 
 ## How it behaves
 
@@ -144,12 +174,15 @@ The package ships ESM and CommonJS builds, and types for TypeScript 5.8 or later
 
 ## Reading the file directly
 
+This version reads only the `/v3/` file, which carries targeting rules. Versions before 0.2.0 read `/v2/`, which has
+none.
+
 The URL holds a hash of the key, never the key itself: the first 32 hex characters of the SHA-256 of
 `satee-public-flags-v1:` followed by the key without its `satee_client_` prefix.
 
 ```sh
 KEY="satee_client_..."
-curl "https://flags.satee.dev/v2/$(printf 'satee-public-flags-v1:%s' "${KEY#satee_client_}" | shasum -a 256 | cut -c1-32)/flags.json"
+curl "https://flags.satee.dev/v3/$(printf 'satee-public-flags-v1:%s' "${KEY#satee_client_}" | shasum -a 256 | cut -c1-32)/flags.json"
 ```
 
 ## Development
@@ -168,7 +201,7 @@ npm run check:types
 ```
 
 `npm test` reads data from the shared
-[provider conformance suite](https://github.com/satee-dev/satee-openfeature-provider-conformance), pinned at v0.7.0 as a
+[provider conformance suite](https://github.com/satee-dev/satee-openfeature-provider-conformance), pinned at v0.8.0 as a
 git submodule in `test/conformance-suite`. Run `git submodule update --init` once after cloning.
 
 A separate CI job loads a test page in Chromium, Firefox and WebKit, with the flag host blocked, hanging or refusing,

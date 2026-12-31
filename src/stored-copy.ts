@@ -17,7 +17,8 @@ export class StoredCopy {
 
   constructor(storage: () => StorageLike | null | undefined, pathId: string, debug: (message: string) => void) {
     this.#storage = storage;
-    // Keyed by the path ID, which keeps environments apart and is no secret; v2 is the file format it holds.
+    // Keyed by the path ID, which keeps environments apart and is no secret. The v2 does not follow the file format: a
+    // new name would leave every visitor's earlier copy in storage for good.
     this.#key = `satee:v2:${pathId}`;
     this.#debug = debug;
   }
